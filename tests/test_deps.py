@@ -34,6 +34,7 @@ from deps import (
     DependencyReport,
     DepStatus,
     _extract_binaries,
+    _extract_sdist,
     _extract_wheel,
     _pypi_wheel_url,
     _run_version,
@@ -433,6 +434,32 @@ def test_select_wheel() -> None:
     names5 = ["pkg-1.0-cp312-cp312-win_amd64.whl"]
     assert _select_wheel(names5, python_tag="311", platform_tag="win_amd64") is None
 
+    # pythonnet multi-tag wheel (real-world shape): py3-none-any platform? no - pythonnet uses cp311+ tags
+    names6 = [
+        "pythonnet-3.2.1-cp311.cp312.cp313.cp314.cp315-none-any.whl",
+        "pythonnet-3.2.1-py3-none-any.whl",
+    ]
+    assert _select_wheel(names6, python_tag="311", platform_tag="win_amd64") == "pythonnet-3.2.1-cp311.cp312.cp313.cp314.cp315-none-any.whl"
+
+    # exact cp311 platform wheel preferred over py3-none-any when both present
+    names7 = [
+        "pkg-1.0-py3-none-any.whl",
+        "pkg-1.0-cp311-cp311-win_amd64.whl",
+    ]
+    assert _select_wheel(names7, python_tag="311", platform_tag="win_amd64") == "pkg-1.0-cp311-cp311-win_amd64.whl"
+
+    # cp312-only wheel is not ok for 311
+    names8 = ["pkg-1.0-cp312-cp312-win_amd64.whl"]
+    assert _select_wheel(names8, python_tag="311", platform_tag="win_amd64") is None
+
+    # abi3 win wheel accepted for 311 (cp37-abi3)
+    names9 = ["pkg-1.0-cp37-abi3-win_amd64.whl"]
+    assert _select_wheel(names9, python_tag="311", platform_tag="win_amd64") == "pkg-1.0-cp37-abi3-win_amd64.whl"
+
+    # manylinux_2_28_x86_64 accepted when host asks manylinux_2_17_x86_64
+    names10 = ["pkg-1.0-cp311-cp311-manylinux_2_28_x86_64.whl"]
+    assert _select_wheel(names10, python_tag="311", platform_tag="manylinux_2_17_x86_64") == "pkg-1.0-cp311-cp311-manylinux_2_28_x86_64.whl"
+
 
 def test_extract_wheel_safety(tmp_path: Path) -> None:
     dest = tmp_path / "libs"
@@ -455,6 +482,42 @@ def test_extract_wheel_safety(tmp_path: Path) -> None:
     assert not (tmp_path / "evil.py").exists()
     assert not (tmp_path / "evil2.py").exists()
     assert not (dest / "abs.py").exists()
+
+
+def test_extract_sdist_strips_prefix_and_skips_metadata(tmp_path: Path) -> None:
+    dest = tmp_path / "libs"
+    dest.mkdir()
+    sdist = tmp_path / "proxy_tools-0.1.0.tar.gz"
+
+    with tarfile.open(sdist, "w:gz") as tf:
+        def add(name: str, content: bytes) -> None:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            tf.addfile(info, io.BytesIO(content))
+
+        add("proxy_tools-0.1.0/setup.py", b"from setuptools import setup\nsetup()\n")
+        add("proxy_tools-0.1.0/PKG-INFO", b"meta\n")
+        add("proxy_tools-0.1.0/README.rst", b"readme\n")
+        add("proxy_tools-0.1.0/proxy_tools/__init__.py", b"# proxy tools\n")
+        add("proxy_tools-0.1.0/proxy_tools/core.py", b"VALUE=1\n")
+        add("proxy_tools-0.1.0/proxy_tools.egg-info/PKG-INFO", b"egg\n")
+        # traversal attempt
+        evil = b"evil=1\n"
+        info = tarfile.TarInfo(name="../evil.py")
+        info.size = len(evil)
+        tf.addfile(info, io.BytesIO(evil))
+
+    _extract_sdist(sdist, dest)
+
+    assert (dest / "proxy_tools" / "__init__.py").exists()
+    assert (dest / "proxy_tools" / "core.py").read_bytes() == b"VALUE=1\n"
+    # metadata stripped
+    assert not (dest / "setup.py").exists()
+    assert not (dest / "PKG-INFO").exists()
+    assert not (dest / "README.rst").exists()
+    assert not (dest / "proxy_tools.egg-info").exists()
+    # traversal blocked
+    assert not (tmp_path / "evil.py").exists()
 
 
 def test_install_webview_stack_with_patches(tmp_path: Path) -> None:
@@ -499,6 +562,127 @@ def test_install_webview_stack_with_patches(tmp_path: Path) -> None:
     assert hasattr(webview, "__version__")
 
 
+def test_install_webview_stack_sdist_fallback_and_skip_markers(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    (app_dir / "libs").mkdir(parents=True)
+
+    def make_fake_webview_wheel(path: Path) -> None:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("webview/__init__.py", "__version__='0.0.test'\n")
+            zf.writestr("webview/util.py", "def ok():\n    return True\n")
+
+    def make_fake_proxy_sdist(path: Path) -> None:
+        with tarfile.open(path, "w:gz") as tf:
+            def add(name: str, content: bytes) -> None:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+            add("proxy_tools-0.1.0/setup.py", b"from setuptools import setup\nsetup()\n")
+            add("proxy_tools-0.1.0/PKG-INFO", b"meta\n")
+            add("proxy_tools-0.1.0/proxy_tools/__init__.py", b"__version__='0.1.0'\n")
+            add("proxy_tools-0.1.0/proxy_tools.egg-info/PKG-INFO", b"egg\n")
+
+    def fake_download(url: str, dest_tmp: Path, on_progress=None, cancel=None) -> None:
+        name = os.path.basename(url.split("?")[0]).lower()
+        if name.endswith(".whl"):
+            make_fake_webview_wheel(dest_tmp)
+        elif name.endswith(".tar.gz"):
+            make_fake_proxy_sdist(dest_tmp)
+        else:
+            raise AssertionError(f"unexpected download url: {url}")
+
+    def fake_pypi_wheel_url(package: str, *, python_tag: str, platform_tag: str) -> str:
+        if package == "proxy_tools":
+            return "https://example.invalid/proxy_tools-0.1.0.tar.gz"
+        return f"https://example.invalid/{package}-0.0.0-py3-none-any.whl"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+            with patch("deps._download", side_effect=fake_download):
+                for mod_name in list(sys.modules.keys()):
+                    if mod_name == "webview" or mod_name.startswith("webview."):
+                        del sys.modules[mod_name]
+                result = install_webview_stack()
+
+        assert result == app_dir / "libs"
+        assert (app_dir / "libs" / "webview" / "__init__.py").exists()
+        assert (app_dir / "libs" / "proxy_tools" / "__init__.py").exists()
+        assert (app_dir / "libs" / ".installed-pywebview").exists()
+        assert (app_dir / "libs" / ".installed-proxy_tools").exists()
+        # metadata should not be dumped at libs root
+        assert not (app_dir / "libs" / "setup.py").exists()
+
+        # second call should skip downloads entirely
+        def fail_download(*a, **k):
+            raise AssertionError("download should not be called when markers exist")
+
+        with patch("deps._pypi_wheel_url", side_effect=AssertionError("resolver should not be called")):
+            with patch("deps._download", side_effect=fail_download):
+                result2 = install_webview_stack()
+        assert result2 == app_dir / "libs"
+
+
 def test_check_webview2_non_windows() -> None:
     with patch("deps.sys.platform", "linux"):
         assert check_webview2() is None
+def test_install_webview_stack_package_sets_linux_and_windows(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    (app_dir / "libs").mkdir(parents=True)
+
+    def make_fake_webview_wheel(path: Path) -> None:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("webview/__init__.py", "__version__='0.0.test'\n")
+            zf.writestr("webview/util.py", "def ok():\n    return True\n")
+
+    def fake_download(url: str, dest_tmp: Path, on_progress=None, cancel=None) -> None:
+        # every artifact can be a wheel containing webview; import only needs webview
+        make_fake_webview_wheel(dest_tmp)
+
+    requested: list[str] = []
+
+    def fake_pypi_wheel_url(package: str, *, python_tag: str, platform_tag: str) -> str:
+        requested.append(package)
+        return f"https://example.invalid/{package}-0.0.0-py3-none-any.whl"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        # Linux package set
+        with patch("deps.sys.platform", "linux"):
+            with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+                with patch("deps._download", side_effect=fake_download):
+                    for mod_name in list(sys.modules.keys()):
+                        if mod_name == "webview" or mod_name.startswith("webview."):
+                            del sys.modules[mod_name]
+                    install_webview_stack()
+    assert requested == ["pywebview", "bottle", "proxy_tools", "typing_extensions"]
+
+    # Windows package set (fresh app dir)
+    requested2: list[str] = []
+    app_dir2 = tmp_path / "app2"
+    (app_dir2 / "bin").mkdir(parents=True)
+    (app_dir2 / "libs").mkdir(parents=True)
+
+    def fake_pypi_wheel_url2(package: str, *, python_tag: str, platform_tag: str) -> str:
+        requested2.append(package)
+        return f"https://example.invalid/{package}-0.0.0-py3-none-any.whl"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir2):
+        with patch("deps.sys.platform", "win32"):
+            with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url2):
+                with patch("deps._download", side_effect=fake_download):
+                    for mod_name in list(sys.modules.keys()):
+                        if mod_name == "webview" or mod_name.startswith("webview."):
+                            del sys.modules[mod_name]
+                    install_webview_stack()
+    assert requested2 == [
+        "pywebview",
+        "bottle",
+        "proxy_tools",
+        "typing_extensions",
+        "pythonnet",
+        "clr_loader",
+        "cffi",
+        "pycparser",
+    ]
+

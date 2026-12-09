@@ -248,41 +248,66 @@ def webview_available() -> bool:
 
 
 def _select_wheel(filenames: list[str], *, python_tag: str, platform_tag: str) -> str | None:
-    # filenames are wheel file names; prefer exact cp<python_tag>-<platform_tag> match,
-    # then abi3/cp3x universal fallbacks:
-    #   accepted patterns in order: f"cp{python_tag}-cp{python_tag}-{platform_tag}",
-    #   any "-abi3-<platform_tag>", "py3-none-any", "py2.py3-none-any"
-    # platform_tag examples: "win_amd64", "manylinux_2_17_x86_64" (also accept manylinux*
-    # variants for linux: any filename containing "_manylinux" and "x86_64" when platform_tag
-    # startswith "manylinux")
+    """Select best wheel filename for host python/platform.
 
-    def is_platform_match(name: str) -> bool:
-        if platform_tag == "win_amd64":
-            return name.endswith("-win_amd64.whl")
-        if platform_tag.startswith("manylinux"):
-            return ("_manylinux" in name and "x86_64" in name) or name.endswith("-manylinux_2_17_x86_64.whl")
-        return name.endswith(f"-{platform_tag}.whl")
+    Parses wheel tags (last 3 fields: python-abi-platform). Supports dot-compressed
+    tags (e.g. cp311.cp312, py2.py3, abi3). Deterministic: highest score wins, first
+    wins ties.
+    """
+    def parse_tags(name: str):
+        if not name.endswith(".whl"):
+            return None
+        base = name[:-4]
+        parts = base.split("-")
+        # {distribution}-{version}(-{build})?-{py}-{abi}-{plat}.whl
+        if len(parts) < 5:
+            return None
+        pytag, abitag, plat = parts[-3], parts[-2], parts[-1]
+        return pytag.split("."), abitag.split("."), plat
 
-    exact = f"cp{python_tag}-cp{python_tag}-{platform_tag}.whl"
-    for name in filenames:
-        if name.endswith(exact):
-            return name
+    def platform_ok(plat: str) -> bool:
+        if plat == "any":
+            return True
+        if plat == platform_tag:
+            return True
+        if platform_tag.startswith("manylinux") and "manylinux" in plat and plat.endswith("x86_64"):
+            return True
+        return False
 
-    # abi3 with platform match
+    best_name: str | None = None
+    best_score: tuple[int, int] | None = None
     for name in filenames:
-        if "-abi3-" in name and is_platform_match(name):
-            return name
-
-    for name in filenames:
-        if name.endswith("py3-none-any.whl"):
-            return name
-    for name in filenames:
-        if name.endswith("py2.py3-none-any.whl"):
-            return name
-    return None
+        parsed = parse_tags(name)
+        if not parsed:
+            continue
+        pytags, abitags, plat = parsed
+        if not platform_ok(plat):
+            continue
+        cp_tag = f"cp{python_tag}"
+        if cp_tag in pytags:
+            py_specific = 2
+        elif "abi3" in abitags or "py3" in pytags:
+            # abi3 wheels are compatible with newer CPython; py3/py2.py3 are universal
+            py_specific = 1
+        else:
+            py_specific = 0
+        if py_specific <= 0:
+            continue
+        plat_specific = 2 if plat != "any" else 1
+        score = (plat_specific + py_specific, plat_specific, py_specific)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_name = name
+    return best_name
 
 
 def _pypi_wheel_url(package: str, *, python_tag: str, platform_tag: str) -> str:
+    """Resolve a downloadable artifact URL for package.
+
+    Prefers a compatible wheel (via _select_wheel). If no compatible wheel exists,
+    falls back to a latest-release sdist (.tar.gz/.zip). Raises RuntimeError only
+    when neither is available.
+    """
     import json
     import urllib.request
 
@@ -291,34 +316,51 @@ def _pypi_wheel_url(package: str, *, python_tag: str, platform_tag: str) -> str:
     with urllib.request.urlopen(req, timeout=30) as response:
         data = json.loads(response.read().decode("utf-8"))
 
-    # prefer latest release files; PyPI json includes "urls" for latest and full releases
     files = data.get("urls") or []
-    # also consider all releases files as fallback (collect wheel names)
-    names: list[str] = []
-    name_to_url: dict[str, str] = {}
-    for f in files:
-        fn = f.get("filename") or ""
-        u = f.get("url") or ""
-        if fn.endswith(".whl") and u:
-            names.append(fn)
-            name_to_url[fn] = u
 
-    if not names:
-        # fallback: scan releases
+    wheel_names: list[str] = []
+    wheel_name_to_url: dict[str, str] = {}
+    sdist_names: list[str] = []
+    sdist_name_to_url: dict[str, str] = {}
+
+    def collect(file_list):
+        for f in file_list:
+            fn = f.get("filename") or ""
+            u = f.get("url") or ""
+            if not fn or not u:
+                continue
+            pt = (f.get("packagetype") or "").lower()
+            if fn.endswith(".whl"):
+                if fn not in wheel_name_to_url:
+                    wheel_names.append(fn)
+                    wheel_name_to_url[fn] = u
+            elif pt == "sdist" or fn.endswith((".tar.gz", ".zip", ".tgz")):
+                if fn not in sdist_name_to_url:
+                    sdist_names.append(fn)
+                    sdist_name_to_url[fn] = u
+
+    collect(files)
+
+    if not wheel_names or not sdist_names:
         releases = data.get("releases") or {}
-        # try in version order is hard; just collect all
         for ver_files in releases.values():
-            for f in ver_files:
-                fn = f.get("filename") or ""
-                u = f.get("url") or ""
-                if fn.endswith(".whl") and u and fn not in name_to_url:
-                    names.append(fn)
-                    name_to_url[fn] = u
+            collect(ver_files)
 
-    chosen = _select_wheel(names, python_tag=python_tag, platform_tag=platform_tag)
-    if not chosen or chosen not in name_to_url:
-        raise RuntimeError(f"Could not find a compatible wheel for {package} (python_tag={python_tag}, platform_tag={platform_tag})")
-    return name_to_url[chosen]
+    chosen = _select_wheel(wheel_names, python_tag=python_tag, platform_tag=platform_tag)
+    if chosen and chosen in wheel_name_to_url:
+        return wheel_name_to_url[chosen]
+
+    # sdist fallback (prefer tar.gz, then zip, then any)
+    for ext_order in (".tar.gz", ".tgz", ".zip"):
+        for fn in sdist_names:
+            if fn.endswith(ext_order):
+                return sdist_name_to_url[fn]
+    if sdist_names:
+        return sdist_name_to_url[sdist_names[0]]
+
+    raise RuntimeError(
+        f"Could not find a compatible wheel or sdist for {package} (python_tag={python_tag}, platform_tag={platform_tag})"
+    )
 
 
 def _extract_wheel(archive: Path, dest: Path) -> None:
@@ -353,19 +395,169 @@ def _extract_wheel(archive: Path, dest: Path) -> None:
                 shutil.copyfileobj(src, out)
 
 
+def _extract_sdist(archive: Path, dest: Path) -> None:
+    """Extract an sdist (.tar.gz/.tgz/.zip) into dest.
+
+    - Strips a single common top-level directory (e.g. proxy_tools-0.1.0/).
+    - Traversal-safe (resolved paths must stay under dest).
+    - Skips root-level metadata files after stripping: setup.py, setup.cfg,
+      pyproject.toml, PKG-INFO, README*, LICENSE*, MANIFEST.in, and *.egg-info dirs.
+    """
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
+
+    def iter_members():
+        if zipfile.is_zipfile(archive):
+            with zipfile.ZipFile(archive) as zf:
+                infos = [m for m in zf.infolist() if m.filename and not m.filename.endswith("/")]
+                names = [m.filename for m in infos]
+                prefix = _sdist_strip_prefix(names)
+                for m in infos:
+                    yield m.filename, prefix, lambda mm=m, z=zf: z.open(mm)
+            return
+        # tar.gz/tgz/tar
+        with tarfile.open(archive, "r:*") as tf:
+            members = [m for m in tf.getmembers() if m.isfile()]
+            names = [m.name for m in members]
+            prefix = _sdist_strip_prefix(names)
+            for m in members:
+                def opener(mm=m, t=tf):
+                    f = t.extractfile(mm)
+                    if f is None:
+                        raise RuntimeError(f"Could not extract {mm.name}")
+                    return f
+                yield m.name, prefix, opener
+
+    # We need to compute prefix once; re-open archives to stream.
+    # Simpler: read names first.
+    names: list[str] = []
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf:
+            names = [m.filename for m in zf.infolist() if m.filename and not m.filename.endswith("/")]
+    elif tarfile.is_tarfile(archive):
+        with tarfile.open(archive, "r:*") as tf:
+            names = [m.name for m in tf.getmembers() if m.isfile()]
+    else:
+        raise RuntimeError(f"Unsupported sdist archive format: {archive.name}")
+    prefix = _sdist_strip_prefix(names)
+
+    def should_skip(rel_name: str) -> bool:
+        # rel_name uses posix-ish separators
+        rel = rel_name.lstrip("/")
+        if not rel:
+            return True
+        parts = rel.split("/")
+        base = parts[0]
+        # skip top-level egg-info dirs entirely (and their contents)
+        if base.endswith(".egg-info"):
+            return True
+        # only filter metadata at root level (after strip)
+        if len(parts) == 1:
+            lower = base.lower()
+            if base in {"setup.py", "setup.cfg", "pyproject.toml", "PKG-INFO", "MANIFEST.in"}:
+                return True
+            if lower.startswith("readme") or lower.startswith("license") or lower.startswith("copying"):
+                return True
+        return False
+
+    def safe_target(rel_name: str) -> Path | None:
+        rel = rel_name.lstrip("/")
+        if not rel or should_skip(rel):
+            return None
+        # normalize away .. by resolving
+        target = dest / rel
+        try:
+            resolved = target.resolve()
+        except Exception:
+            return None
+        if not (str(resolved).startswith(str(dest_resolved) + os.sep) or resolved == dest_resolved):
+            return None
+        # also reject any .. path component explicitly
+        if any(part == ".." for part in Path(rel).parts):
+            return None
+        return target
+
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf:
+            for member in zf.infolist():
+                if not member.filename or member.filename.endswith("/"):
+                    continue
+                rel = _strip_sdist_prefix(member.filename, prefix)
+                target = safe_target(rel)
+                if target is None:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+        return
+
+    with tarfile.open(archive, "r:*") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            rel = _strip_sdist_prefix(member.name, prefix)
+            target = safe_target(rel)
+            if target is None:
+                continue
+            src = tf.extractfile(member)
+            if src is None:
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def _sdist_strip_prefix(names: list[str]) -> str | None:
+    # Common top-level dir (e.g. "proxy_tools-0.1.0/"); strip only if there is
+    # exactly one such top-level component and it looks like a dir prefix.
+    tops: set[str] = set()
+    for n in names:
+        if n.startswith("./"):
+            n = n[2:]
+        if not n or n.startswith("/"):
+            continue
+        parts = n.split("/")
+        # ignore traversal/odd names when deciding prefix; they'll be filtered later
+        if any(p in ("..", "") for p in parts):
+            continue
+        top = parts[0]
+        if top:
+            tops.add(top)
+    if len(tops) == 1:
+        top = next(iter(tops))
+        # only strip if members actually have a subpath (i.e. dir prefix)
+        for raw in names:
+            nn = raw[2:] if raw.startswith("./") else raw
+            if nn.startswith(top + "/"):
+                return top
+    return None
+
+
+def _strip_sdist_prefix(name: str, prefix: str | None) -> str:
+    n = name[2:] if name.startswith("./") else name
+    if prefix and (n == prefix or n.startswith(prefix + "/")):
+        n = n[len(prefix) + 1 :]
+    return n
+
+
 def install_webview_stack(on_progress: ProgressCb | None = None, cancel: Callable[[], bool] | None = None) -> Path:
-    # packages: [("pywebview", universal), ("proxy_tools", universal)] always;
-    # on win32 also [("pythonnet", cp311/win_amd64), ("clr_loader", abi3/win_amd64)]
+    # Packages: always pywebview + bottle + proxy_tools + typing_extensions.
+    # On Windows also pythonnet + clr_loader + cffi + pycparser (WebView2/.NET backend).
+    # Linux/macOS GTK/Qt/objc backends are system-provided (not pip-installed here).
     python_tag = f"{sys.version_info.major}{sys.version_info.minor}"
     platform_tag = "win_amd64" if sys.platform.startswith("win") else "manylinux_2_17_x86_64"
     packages: list[tuple[str, str, str]] = [
         ("pywebview", python_tag, platform_tag),
+        ("bottle", python_tag, platform_tag),
         ("proxy_tools", python_tag, platform_tag),
+        ("typing_extensions", python_tag, platform_tag),
     ]
     if sys.platform.startswith("win"):
         packages += [
             ("pythonnet", python_tag, "win_amd64"),
             ("clr_loader", python_tag, "win_amd64"),
+            ("cffi", python_tag, "win_amd64"),
+            ("pycparser", python_tag, "win_amd64"),
         ]
 
     dest_dir = libs_dir()
@@ -373,21 +565,40 @@ def install_webview_stack(on_progress: ProgressCb | None = None, cancel: Callabl
 
     total = len(packages)
     for i, (package, py_tag, plat_tag) in enumerate(packages, start=1):
+        marker = dest_dir / f".installed-{package}"
+        if marker.exists():
+            if on_progress:
+                on_progress(None, f"Skipping {package} (already installed)")
+            continue
         if on_progress:
             on_progress(None, f"Resolving {package} ({i}/{total})...")
-        wheel_url = _pypi_wheel_url(package, python_tag=py_tag, platform_tag=plat_tag)
-        wheel_name = os.path.basename(wheel_url.split("?")[0])
-        wheel_path = dest_dir / wheel_name
-        tmp_path = Path(str(wheel_path) + ".part")
+        artifact_url = _pypi_wheel_url(package, python_tag=py_tag, platform_tag=plat_tag)
+        artifact_name = os.path.basename(artifact_url.split("?")[0])
+        artifact_path = dest_dir / artifact_name
+        tmp_path = Path(str(artifact_path) + ".part")
         if on_progress:
             on_progress(None, f"Downloading {package}...")
-        _download(wheel_url, tmp_path, on_progress, cancel)
-        os.replace(tmp_path, wheel_path)
+        _download(artifact_url, tmp_path, on_progress, cancel)
+        os.replace(tmp_path, artifact_path)
         if on_progress:
             on_progress(None, f"Extracting {package}...")
-        _extract_wheel(wheel_path, dest_dir)
+        lower = artifact_name.lower()
+        if lower.endswith(".whl") or lower.endswith(".zip"):
+            _extract_wheel(artifact_path, dest_dir)
+        elif lower.endswith(".tar.gz") or lower.endswith(".tgz") or tarfile.is_tarfile(artifact_path):
+            _extract_sdist(artifact_path, dest_dir)
+        else:
+            # best-effort: try wheel/zip then tar
+            try:
+                _extract_wheel(artifact_path, dest_dir)
+            except Exception:
+                _extract_sdist(artifact_path, dest_dir)
         try:
-            wheel_path.unlink(missing_ok=True)
+            artifact_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            marker.write_text("ok\n", encoding="utf-8")
         except Exception:
             pass
 
