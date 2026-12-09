@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import sys
 import platform
 import stat
 import tarfile
@@ -17,9 +18,11 @@ from app_paths import (
     add_history,
     app_data_dir,
     bin_dir,
+    child_env,
     clear_history,
     config_path,
     history_path,
+    libs_dir,
     load_config,
     load_history,
     save_config,
@@ -31,13 +34,19 @@ from deps import (
     DependencyReport,
     DepStatus,
     _extract_binaries,
+    _extract_wheel,
+    _pypi_wheel_url,
     _run_version,
+    _select_wheel,
     check_dependencies,
+    check_webview2,
     find_ffmpeg,
     install_ffmpeg,
     install_missing,
+    install_webview_stack,
     install_ytdlp,
     is_frozen,
+    webview_available,
     ytdlp_command,
 )
 
@@ -234,6 +243,7 @@ def test_check_dependencies_shape_and_never_raises(tmp_path: Path) -> None:
     assert isinstance(report.tkinter, DepStatus)
     assert isinstance(report.ffmpeg, DepStatus)
     assert isinstance(report.ytdlp, DepStatus)
+    assert isinstance(report.webview, DepStatus)
     assert report.python.found is True
     # ready is a bool property
     assert isinstance(report.ready, bool)
@@ -364,3 +374,131 @@ def test__run_version_passes_no_window_kwargs() -> None:
             out = _run_version(["x"])
     assert out == "v1"
     assert captured["creationflags"] == 134217728
+
+
+# ---------------------------------------------------------------------------
+# app_paths additions
+# ---------------------------------------------------------------------------
+
+
+def test_libs_dir_and_child_env(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        ld = libs_dir()
+        assert ld == app_dir / "libs"
+        assert ld.exists()
+    env = child_env()
+    assert env.get("PYTHONUNBUFFERED") == "1"
+    # inherits PATH
+    assert env.get("PATH") == os.environ.get("PATH")
+    # is a copy
+    env["__TEST__"] = "x"
+    assert "__TEST__" not in os.environ
+
+
+# ---------------------------------------------------------------------------
+# webview helpers
+# ---------------------------------------------------------------------------
+
+
+def test_select_wheel() -> None:
+    # cp311 win exact picks
+    names = [
+        "pkg-1.0-cp311-cp311-win_amd64.whl",
+        "pkg-1.0-cp312-cp312-win_amd64.whl",
+        "pkg-1.0-py3-none-any.whl",
+    ]
+    assert _select_wheel(names, python_tag="311", platform_tag="win_amd64") == "pkg-1.0-cp311-cp311-win_amd64.whl"
+
+    # abi3 fallback win
+    names2 = [
+        "pkg-1.0-cp39-abi3-win_amd64.whl",
+        "pkg-1.0-py3-none-any.whl",
+    ]
+    assert _select_wheel(names2, python_tag="311", platform_tag="win_amd64") == "pkg-1.0-cp39-abi3-win_amd64.whl"
+
+    # py3-none-any fallback
+    names3 = ["pkg-1.0-py3-none-any.whl", "pkg-1.0-py2.py3-none-any.whl"]
+    assert _select_wheel(names3, python_tag="311", platform_tag="win_amd64") == "pkg-1.0-py3-none-any.whl"
+
+    # linux manylinux abi3
+    names4 = [
+        "pkg-1.0-cp37-abi3-manylinux_2_17_x86_64.whl",
+        "pkg-1.0-py3-none-any.whl",
+    ]
+    assert _select_wheel(names4, python_tag="311", platform_tag="manylinux_2_17_x86_64") == "pkg-1.0-cp37-abi3-manylinux_2_17_x86_64.whl"
+
+    # returns None when only incompatible cp312 win on cp311 request
+    names5 = ["pkg-1.0-cp312-cp312-win_amd64.whl"]
+    assert _select_wheel(names5, python_tag="311", platform_tag="win_amd64") is None
+
+
+def test_extract_wheel_safety(tmp_path: Path) -> None:
+    dest = tmp_path / "libs"
+    dest.mkdir()
+    wheel = tmp_path / "fake.whl"
+    with zipfile.ZipFile(wheel, "w") as zf:
+        zf.writestr("webview/__init__.py", "# fake webview\n")
+        zf.writestr("webview/util.py", "x=1\n")
+        # traversal
+        zf.writestr("../evil.py", "evil=1\n")
+        zf.writestr("sub/../../evil2.py", "evil=2\n")
+        # absolute-like
+        zf.writestr("/abs.py", "abs=1\n")
+
+    _extract_wheel(wheel, dest)
+
+    assert (dest / "webview" / "__init__.py").exists()
+    assert (dest / "webview" / "util.py").exists()
+    # nothing outside dest
+    assert not (tmp_path / "evil.py").exists()
+    assert not (tmp_path / "evil2.py").exists()
+    assert not (dest / "abs.py").exists()
+
+
+def test_install_webview_stack_with_patches(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    (app_dir / "libs").mkdir(parents=True)
+
+    # build a fake wheel containing a webview package
+    def make_fake_wheel(path: Path) -> None:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("webview/__init__.py", "__version__='0.0.test'\n")
+            zf.writestr("webview/util.py", "def ok():\n    return True\n")
+            zf.writestr("proxy_tools/__init__.py", "# proxy\n")
+            zf.writestr("fakepkg-0.0.0.dist-info/METADATA", "Name: fake\n")
+
+    def fake_download(url: str, dest_tmp: Path, on_progress=None, cancel=None) -> None:
+        make_fake_wheel(dest_tmp)
+
+    def fake_pypi_wheel_url(package: str, *, python_tag: str, platform_tag: str) -> str:
+        return f"https://example.invalid/{package}-0.0.0-py3-none-any.whl"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+            with patch("deps._download", side_effect=fake_download):
+                # ensure our fake import is fresh
+                for mod_name in list(sys.modules.keys()):
+                    if mod_name == "webview" or mod_name.startswith("webview."):
+                        del sys.modules[mod_name]
+                result = install_webview_stack()
+
+    assert result == app_dir / "libs"
+    assert (app_dir / "libs" / "webview" / "__init__.py").exists()
+    # import should work from libs
+    if str(app_dir / "libs") not in sys.path:
+        sys.path.insert(0, str(app_dir / "libs"))
+    import importlib
+    importlib.invalidate_caches()
+    for mod_name in list(sys.modules.keys()):
+        if mod_name == "webview" or mod_name.startswith("webview."):
+            del sys.modules[mod_name]
+    import webview  # noqa
+    assert hasattr(webview, "__version__")
+
+
+def test_check_webview2_non_windows() -> None:
+    with patch("deps.sys.platform", "linux"):
+        assert check_webview2() is None

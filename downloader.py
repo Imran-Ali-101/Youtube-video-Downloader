@@ -1,110 +1,301 @@
-"""StreamGet v2.2 entry point.
+"""StreamGet v2.2 entry point (pywebview UI).
 
-Thin launcher: builds the main window, which hosts the first-run setup
-wizard as its "setup" page. Importing this module has no side effects.
+Bootstrap: makes sure the pywebview libraries are importable (installing
+them into the per-user libs folder on first run via a small Tk installer
+window), then launches the HTML UI in a pywebview window backed by
+`web_api.Api`. Importing this module has no side effects; `webview` is
+only imported inside functions, after the bootstrap.
 """
 
 from __future__ import annotations
 
 import os
+import queue
 import sys
-import tkinter as tk
+import threading
 from pathlib import Path
 
-from app_paths import APP_VERSION, load_config, update_config
-from main_window import MainView
-from theme import apply_theme, resolve_theme
+import deps
+from app_paths import APP_VERSION, load_config
+
+try:  # backend contract (lands with the v2.3 backend upgrade)
+    from app_paths import libs_dir
+except ImportError:  # pragma: no cover - pre-upgrade fallback
+
+    def libs_dir() -> Path:
+        from app_paths import app_data_dir
+
+        result = app_data_dir() / "libs"
+        result.mkdir(parents=True, exist_ok=True)
+        return result
 
 
-def _asset_path(name: str) -> Path:
-    """Return path to a bundled asset, working in dev and frozen builds."""
+def _ensure_libs_on_path() -> None:
+    try:
+        libs = Path(libs_dir())
+    except Exception:
+        return
+    try:
+        text = str(libs)
+        if libs.exists() and text not in sys.path:
+            sys.path.insert(0, text)
+    except Exception:
+        pass
+
+
+def _import_webview():
+    _ensure_libs_on_path()
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import webview
+
+    return webview
+
+
+def _run_bootstrap() -> bool:
+    """Tk installer window for the pywebview libraries. Returns success."""
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except Exception as exc:
+        print(
+            "StreamGet: pywebview is not installed yet, and Tkinter is unavailable "
+            f"for the setup window ({exc}).\n"
+            "Install the interface libraries manually, e.g.:\n"
+            "  pip install pywebview\n"
+            "or install python3-tk and run StreamGet again so the setup window can download them for you.",
+            file=sys.stderr,
+        )
+        return False
+
+    state: dict = {"ok": False, "cancel": threading.Event(), "running": False}
+    ui_queue: queue.Queue = queue.Queue()
+
+    root = tk.Tk()
+    root.title("StreamGet Setup")
+    root.geometry("540x400")
+    root.minsize(460, 340)
+    try:
+        icon = Path(__file__).resolve().parent / "logo.png"
+        if icon.exists():
+            root.iconphoto(True, tk.PhotoImage(file=str(icon)))
+    except Exception:
+        pass
+
+    tk.Label(root, text="StreamGet Setup", font=("TkDefaultFont", 14, "bold")).pack(anchor="w", padx=16, pady=(14, 4))
+    tk.Label(
+        root,
+        text="Installing the StreamGet interface (pywebview)…\nThis downloads a few libraries into your user folder and needs an internet connection.",
+        justify="left",
+    ).pack(anchor="w", padx=16, pady=(0, 10))
+
+    progress = ttk.Progressbar(root, orient="horizontal", mode="determinate", maximum=100)
+    progress.pack(fill=tk.X, padx=16, pady=(0, 10))
+
+    log_text = tk.Text(root, height=9, wrap="word", state="disabled")
+    log_text.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 10))
+
+    error_label = tk.Label(root, text="", fg="#c0392b", justify="left", anchor="w")
+    error_label.pack(fill=tk.X, padx=16, pady=(0, 6))
+
+    buttons = tk.Frame(root)
+    buttons.pack(fill=tk.X, padx=16, pady=(0, 14))
+    cancel_btn = tk.Button(buttons, text="Cancel", command=lambda: state["cancel"].set())
+    cancel_btn.pack(side=tk.LEFT)
+    retry_btn = tk.Button(buttons, text="Retry", state="disabled")
+    retry_btn.pack(side=tk.RIGHT, padx=(8, 0))
+    close_btn = tk.Button(buttons, text="Close", command=root.destroy)
+    close_btn.pack(side=tk.RIGHT)
+
+    progress_indeterminate = {"active": False}
+
+    def append_log(message: str) -> None:
+        try:
+            log_text.configure(state="normal")
+            try:
+                log_text.insert(tk.END, message.rstrip() + "\n")
+                # Cap the bootstrap log at ~300 lines.
+                try:
+                    count = int(log_text.index("end-1c").split(".")[0])
+                except Exception:
+                    count = 0
+                if count > 300:
+                    log_text.delete("1.0", f"{count - 300 + 1}.0")
+                log_text.see(tk.END)
+            finally:
+                log_text.configure(state="disabled")
+        except Exception:
+            pass
+
+    def set_progress(percent, message: str) -> None:
+        append_log(message)
+        try:
+            if percent is None:
+                if not progress_indeterminate["active"]:
+                    progress.configure(mode="indeterminate")
+                    progress.start(12)
+                    progress_indeterminate["active"] = True
+            else:
+                if progress_indeterminate["active"]:
+                    progress.stop()
+                    progress_indeterminate["active"] = False
+                progress.configure(mode="determinate", maximum=100, value=max(0, min(100, int(percent))))
+        except Exception:
+            pass
+
+    def worker() -> None:
+        cancel = state["cancel"]
+
+        def cb(percent, msg) -> None:
+            ui_queue.put(("progress", percent, msg))
+
+        try:
+            installer = getattr(deps, "install_webview_stack", None)
+            if not callable(installer):
+                raise RuntimeError("The pywebview installer is not available in this build.")
+            installer(cb, cancel.is_set)
+            if cancel.is_set():
+                raise RuntimeError("Install cancelled.")
+            if os.name == "nt":
+                checker = getattr(deps, "check_webview2", None)
+                runtime_installer = getattr(deps, "install_webview2_runtime", None)
+                if callable(checker) and checker() is False and callable(runtime_installer):
+                    cb(None, "Installing Microsoft Edge WebView2 Runtime…")
+                    runtime_installer(cb, cancel.is_set)
+        except Exception as exc:
+            ui_queue.put(("error", str(exc) or "Install failed."))
+        else:
+            ui_queue.put(("done", ""))
+
+    def start_worker() -> None:
+        if state["running"]:
+            return
+        state["running"] = True
+        state["cancel"] = threading.Event()
+        try:
+            error_label.configure(text="")
+        except Exception:
+            pass
+        try:
+            retry_btn.configure(state="disabled")
+        except Exception:
+            pass
+        threading.Thread(target=worker, daemon=True).start()
+        try:
+            root.after(50, poll_queue)
+        except Exception:
+            pass
+
+    def poll_queue() -> None:
+        try:
+            while True:
+                try:
+                    kind, payload = ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                if kind == "progress":
+                    percent, message = payload
+                    if message:
+                        set_progress(percent, str(message))
+                elif kind == "done":
+                    state["ok"] = True
+                    state["running"] = False
+                    try:
+                        root.destroy()
+                    except Exception:
+                        pass
+                    return
+                elif kind == "error":
+                    state["running"] = False
+                    if progress_indeterminate["active"]:
+                        try:
+                            progress.stop()
+                            progress_indeterminate["active"] = False
+                        except Exception:
+                            pass
+                    try:
+                        error_label.configure(text=str(payload))
+                    except Exception:
+                        pass
+                    append_log(str(payload))
+                    try:
+                        retry_btn.configure(state="normal")
+                    except Exception:
+                        pass
+                    return
+        except Exception:
+            pass
+        if state["running"]:
+            try:
+                root.after(50, poll_queue)
+            except Exception:
+                pass
+
+    retry_btn.configure(command=start_worker)
+    append_log("Checking interface libraries…")
+    start_worker()
+    try:
+        root.mainloop()
+    except Exception:
+        return False
+    return bool(state["ok"])
+
+
+def _webui_index_path() -> Path:
     base = getattr(sys, "_MEIPASS", None)
-    if base:
-        return Path(base) / name
-    return Path(__file__).resolve().parent / name
+    root = Path(base) if base else Path(__file__).resolve().parent
+    return root / "webui" / "index.html"
 
 
-def _apply_window_icon(root: tk.Tk) -> None:
-    """Best-effort window icon; never raises."""
+def launch() -> int:
+    _ensure_libs_on_path()
     try:
-        if sys.platform.startswith("win"):
-            ico = _asset_path("logo.ico")
-            if ico.exists():
-                root.iconbitmap(str(ico))
-                return
+        webview = _import_webview()
+    except ImportError:
+        if not _run_bootstrap():
+            return 1
+        try:
+            webview = _import_webview()
+        except ImportError as exc:
+            print(
+                f"StreamGet: pywebview could not be imported after setup ({exc}).\n"
+                "Try running StreamGet again, or install it manually with: pip install pywebview",
+                file=sys.stderr,
+            )
+            return 1
+
+    from web_api import Api
+
+    config = load_config()
+    theme_setting = str(config.get("theme", "system") or "system").lower()
+    background = "#eef3f8" if theme_setting == "light" else "#0a141f"
+
+    api = Api()
+    try:
+        api.start_dep_check()
     except Exception:
         pass
-    try:
-        png = _asset_path("logo.png")
-        if png.exists():
-            img = tk.PhotoImage(file=str(png))
-            root.iconphoto(True, img)
-            # Keep a reference so the image is not garbage-collected.
-            root._icon_photo = img  # type: ignore[attr-defined]
-    except Exception:
-        pass
+
+    index_path = _webui_index_path()
+    window = webview.create_window(
+        "StreamGet",
+        url=index_path.as_uri(),
+        js_api=api,
+        width=1180,
+        height=760,
+        min_size=(920, 600),
+        background_color=background,
+    )
+    api.set_window(window)
+    webview.start()
+    return 0
 
 
 def main() -> None:
-    config = load_config()
-    root = tk.Tk()
-    root.title("StreamGet")
-    _apply_window_icon(root)
-
-    screen_w = root.winfo_screenwidth()
-    screen_h = root.winfo_screenheight()
-    width = min(880, int(screen_w * 0.92))
-    height = min(700, int(screen_h * 0.90))
-    x = max((screen_w - width) // 2, 0)
-    y = max((screen_h - height) // 2, 0)
-    root.geometry(f"{width}x{height}+{x}+{y}")
-    root.minsize(680, 560)
-    root.resizable(True, True)
-
-    container = tk.Frame(root)
-    container.pack(fill=tk.BOTH, expand=True)
-
-    state = {
-        "config": config,
-        "theme_setting": config.get("theme", "system"),
-        "theme": resolve_theme(config.get("theme", "system")),
-        "page": "download" if config.get("onboarded") else "setup",
-    }
-
-    def _clear_container() -> None:
-        for child in container.winfo_children():
-            child.destroy()
-
-    def toggle_theme() -> None:
-        new_setting = "light" if state["theme"].name == "dark" else "dark"
-        state["theme_setting"] = new_setting
-        state["config"] = update_config(theme=new_setting)
-        state["theme"] = resolve_theme(new_setting)
-        apply_theme(root, state["theme"])
-        # Rebuild the main view so all widgets pick up the new theme,
-        # preserving the current page.
-        show_main()
-
-    def show_main() -> None:
-        state["config"] = load_config()
-        state["theme_setting"] = state["config"].get("theme", "system")
-        state["theme"] = resolve_theme(state["theme_setting"])
-        apply_theme(root, state["theme"])
-        _clear_container()
-        view = MainView(
-            container,
-            theme=state["theme"],
-            config=state["config"],
-            on_toggle_theme=toggle_theme,
-            initial_page=state["page"],
-            on_page_change=lambda p: state.__setitem__("page", p),
-        )
-        view.pack(fill=tk.BOTH, expand=True)
-
-    apply_theme(root, state["theme"])
-    show_main()
-
-    root.mainloop()
+    code = launch()
+    if code:
+        sys.exit(code)
 
 
 if __name__ == "__main__":

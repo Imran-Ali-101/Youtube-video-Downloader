@@ -154,3 +154,15 @@ def thumbs_dir() -> Path:
     result = app_data_dir() / "thumbs"
     result.mkdir(parents=True, exist_ok=True)
     return result
+
+
+def libs_dir() -> Path:
+    result = app_data_dir() / "libs"
+    result.mkdir(parents=True, exist_ok=True)
+    return result
+
+
+def child_env() -> dict:
+    env = dict(os.environ)
+    env["PYTHONUNBUFFERED"] = "1"
+    return env

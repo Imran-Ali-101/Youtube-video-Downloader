@@ -1,5 +1,6 @@
-# StreamGet v2.1 needs no pip packages at runtime (stdlib only).
-# yt-dlp + ffmpeg are downloaded portably on first run (see README).
+# StreamGet v2.2 runtime: standard library only for the download engine.
+# The pywebview interface libraries are installed on first run into the
+# per-user libs folder (see README) — intentionally not pip-bundled here.
 # Development/build only — NOT bundled into release packages:
 pyinstaller
 yt-dlp

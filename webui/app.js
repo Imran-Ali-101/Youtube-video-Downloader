@@ -1,0 +1,1102 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+
+function esc(value) {
+  return String(value == null ? "" : value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function shorten(text, limit) {
+  const s = String(text == null ? "" : text);
+  if (s.length <= limit) return s;
+  return s.slice(0, Math.max(0, limit - 3)).trimEnd() + "...";
+}
+
+const ICON = {
+  image:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 16l-5-5-9 8"/></svg>',
+};
+
+let snapshot = null;
+let demo = false;
+let demoStarted = false;
+let realStarted = false;
+let currentPage = "downloads";
+let info = null;
+let pollBusy = false;
+let logsOpen = false;
+let logsOffset = 0;
+let logsTimer = null;
+let toastTimer = null;
+let clearArmed = false;
+let clearTimer = null;
+let lastInstallMessage = "";
+const thumbCache = new Map();
+const thumbPending = new Set();
+let lastSigs = {};
+
+function api() {
+  return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
+}
+
+/* ---------------- Demo snapshot (plain-browser QA fallback) ---------------- */
+
+function demoSnapshot() {
+  return {
+    app_version: "2.2.0",
+    config: {
+      quality: "1080",
+      container: "mp4",
+      last_folder: "/home/user/Videos",
+      theme: "dark",
+      open_after: false,
+      embed_thumbnail: false,
+      embed_subtitles: false,
+    },
+    deps: {
+      python: { name: "python", found: true, detail: "3.11.9", path: "/usr/bin/python3", version: "3.11.9" },
+      webview: { name: "webview", found: true, detail: "pywebview ready", path: "", version: "5.1" },
+      ffmpeg: { name: "ffmpeg", found: true, detail: "ffmpeg version 6.1.2", path: "/usr/bin/ffmpeg", version: "ffmpeg version 6.1.2" },
+      ytdlp: { name: "yt-dlp", found: true, detail: "2024.10.07", path: "/usr/bin/yt-dlp", version: "2024.10.07" },
+      ready: true,
+    },
+    deps_checking: false,
+    items: [
+      {
+        id: 1, url: "https://www.youtube.com/watch?v=demo1", title: "Demo Song Title",
+        is_playlist: false, quality: "1080", container: "mp4", status: "downloading",
+        status_text: "64% · 2.4 MiB/s · remaining 00:12", percent: 64, speed: "2.4 MiB/s",
+        eta: "00:12", remaining: "Demo Song Title.mp4", files: [], errors: [],
+        added_at: "2026-12-09T19:00:00", thumb_path: "", date_label: "09 Dec 2026 19:00",
+        save_dir: "/home/user/Videos",
+      },
+      {
+        id: 2, url: "https://www.youtube.com/watch?v=demo2", title: "Second demo video",
+        is_playlist: false, quality: "720", container: "mp4", status: "downloading",
+        status_text: "23% · 1.1 MiB/s · remaining 00:48", percent: 23, speed: "1.1 MiB/s",
+        eta: "00:48", remaining: "Second demo video.mp4", files: [], errors: [],
+        added_at: "2026-12-09T19:02:00", thumb_path: "", date_label: "09 Dec 2026 19:02",
+        save_dir: "/home/user/Videos",
+      },
+      {
+        id: 3, url: "https://www.youtube.com/watch?v=demo3", title: "",
+        is_playlist: false, quality: "1080", container: "webm", status: "queued",
+        status_text: "Queued", percent: null, speed: "", eta: "", remaining: "",
+        files: [], errors: [], added_at: "2026-12-09T19:04:00", thumb_path: "",
+        date_label: "09 Dec 2026 19:04", save_dir: "/home/user/Videos",
+      },
+      {
+        id: 4, url: "https://www.youtube.com/playlist?list=PLdemo", title: "Finished demo video",
+        is_playlist: true, quality: "1080", container: "mp4", status: "done",
+        status_text: "Finished demo video.mp4", percent: 100, speed: "", eta: "",
+        remaining: "Finished demo video.mp4", files: ["/home/user/Videos/Finished demo video.mp4"],
+        errors: [], added_at: "2026-12-09T18:40:00", thumb_path: "",
+        date_label: "09 Dec 2026 18:40", save_dir: "/home/user/Videos",
+      },
+    ],
+    history: [
+      {
+        url: "https://www.youtube.com/watch?v=demo3", title: "Finished demo video",
+        filepath: "/home/user/Videos/Finished demo video.mp4", quality: "1080",
+        status: "completed", size_bytes: 157286400,
+        downloaded_at: "2026-12-09T18:41:00+00:00", thumb_path: "", is_playlist: true,
+      },
+      {
+        url: "https://www.youtube.com/watch?v=demo4", title: "An older completed download",
+        filepath: "/home/user/Videos/An older completed download.mp4", quality: "720",
+        status: "completed", size_bytes: 52428800,
+        downloaded_at: "2026-12-08T10:24:00+00:00", thumb_path: "", is_playlist: false,
+      },
+    ],
+    install: { running: false, percent: null, message: "", error: null, done: false },
+    webview2: null,
+    counts: { active: 2, completed: 1, failed: 0, queued: 1 },
+  };
+}
+
+/* ---------------- Theme / toast / pages ---------------- */
+
+function normalizeTheme(t) {
+  return t === "light" ? "light" : "dark";
+}
+
+let queryTheme = null;
+
+function applyThemeVisual(t) {
+  const n = normalizeTheme(t);
+  document.documentElement.dataset.theme = n;
+  $("themeLight").dataset.active = n === "light" ? "true" : "false";
+  $("themeDark").dataset.active = n === "dark" ? "true" : "false";
+  return n;
+}
+
+function applyTheme(t) {
+  const n = applyThemeVisual(t);
+  try {
+    localStorage.setItem("streamget-theme", n);
+  } catch (e) { /* private mode */ }
+  return n;
+}
+
+function themeFromQuery() {
+  try {
+    const v = new URLSearchParams(location.search).get("theme");
+    return v === "light" || v === "dark" ? v : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function showToast(message, isError) {
+  const toast = $("toast");
+  toast.textContent = message;
+  toast.className = "toast show" + (isError ? " error" : "");
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toast.className = "toast";
+  }, 3400);
+}
+
+function showPage(name) {
+  currentPage = name;
+  document.querySelectorAll(".page").forEach((p) => {
+    p.classList.toggle("active", p.id === "page-" + name);
+  });
+  document.querySelectorAll(".nav-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.page === name);
+  });
+  if (snapshot) renderDynamic(snapshot, true);
+}
+
+/* ---------------- Formatting helpers ---------------- */
+
+function qualityLabel(q) {
+  if (!q) return "—";
+  return q === "best" ? "Best" : String(q).replace(/p$/, "") + "p";
+}
+
+function fmtSizeMiB(bytes) {
+  const n = Number(bytes) || 0;
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function fmtDate(iso) {
+  const raw = String(iso || "");
+  if (!raw) return "";
+  const dt = new Date(raw);
+  if (isNaN(dt.getTime())) return raw.slice(0, 16).replace("T", " ");
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${pad(dt.getDate())} ${months[dt.getMonth()]} ${dt.getFullYear()} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+}
+
+function parentOf(path) {
+  const clean = String(path || "").replace(/[\\/]+$/, "");
+  const m = clean.match(/^(.*)[\\/][^\\/]*$/);
+  return m ? m[1] : "";
+}
+
+function shortVersion(kind, dep) {
+  if (!dep || !dep.found) return "—";
+  const raw = String(dep.version || dep.detail || "").trim();
+  if (!raw) return "—";
+  if (kind === "ffmpeg") {
+    const m = raw.match(/version\s+([^\s]+)/i);
+    return m ? m[1] : shorten(raw.split(/\s+/)[0], 18);
+  }
+  return shorten(raw.split(/\s+/)[0], 18);
+}
+
+/* ---------------- Thumbnails ---------------- */
+
+function loadThumb(path) {
+  const a = api();
+  if (!a || thumbPending.has(path)) return;
+  thumbPending.add(path);
+  Promise.resolve(a.get_thumb(path))
+    .then((uri) => {
+      thumbPending.delete(path);
+      if (!uri) return;
+      thumbCache.set(path, uri);
+      document.querySelectorAll('[data-thumb]').forEach((el) => {
+        if (el.dataset.thumb !== path) return;
+        const img = document.createElement("img");
+        img.className = el.className;
+        img.alt = "";
+        img.src = uri;
+        el.replaceWith(img);
+      });
+    })
+    .catch(() => thumbPending.delete(path));
+}
+
+function thumbHTML(path, cls) {
+  if (!path) {
+    return `<div class="${cls} thumb-ph" aria-hidden="true">${ICON.image}<span>No preview</span></div>`;
+  }
+  const uri = thumbCache.get(path);
+  if (uri) return `<img class="${cls}" src="${uri}" alt="">`;
+  loadThumb(path);
+  return `<div class="${cls} thumb-ph" data-thumb="${esc(path)}" aria-hidden="true">${ICON.image}<span>No preview</span></div>`;
+}
+
+/* ---------------- Row builders ---------------- */
+
+function smallBtn(action, id, label, disabled, extra, cls) {
+  return `<button class="btn btn-ghost btn-sm${cls ? " " + cls : ""}" type="button" data-action="${action}" data-id="${id}"${extra || ""}${disabled ? " disabled" : ""}>${esc(label)}</button>`;
+}
+
+function pill(status, label) {
+  return `<span class="pill ${esc(status)}">${esc(label)}</span>`;
+}
+
+function isPlaylistEntry(entry) {
+  return Boolean(entry.is_playlist || /[?&]list=/.test(String(entry.url || "")));
+}
+
+function itemRowHTML(it) {
+  const title = it.title || shorten(it.url, 90);
+  const pct = it.percent == null ? 0 : Math.max(0, Math.min(100, Number(it.percent) || 0));
+  const isActive = it.status === "downloading" || it.status === "paused";
+  const statusClass =
+    it.status === "done" ? "ok" :
+    it.status === "failed" || it.status === "cancelled" ? "err" :
+    it.status === "completed_with_errors" ? "warn" : "";
+  const meta = `${it.date_label || ""} · ${qualityLabel(it.quality)} · ${String(it.container || "").toUpperCase()}${it.is_playlist ? " · Playlist" : ""}`;
+  let actions = "";
+  if (it.status === "paused") {
+    actions += smallBtn("resume", it.id, "Resume", false);
+  } else {
+    actions += smallBtn("pause", it.id, "Pause", !isActive);
+  }
+  actions += smallBtn("cancel", it.id, "Cancel", !isActive);
+  if (it.status === "failed" || it.status === "cancelled") {
+    actions += smallBtn("retry", it.id, "Retry", false);
+  }
+  const hasFile = Array.isArray(it.files) && it.files.length > 0;
+  actions += smallBtn("open-file", it.id, "Open file", !hasFile);
+  actions += smallBtn("open-folder", it.id, "Open folder", false, ` data-folder="${esc(it.save_dir || "")}"`);
+  actions += smallBtn("remove", it.id, "Remove", isActive, null, "btn-wide");
+  const remainingLine = it.remaining && isActive
+    ? `<div class="row-meta">${esc(shorten(it.remaining, 70))}</div>` : "";
+  return `
+  <div class="row">
+    ${thumbHTML(it.thumb_path || "", "row-thumb")}
+    <div class="row-main">
+      <div class="row-title" title="${esc(title)}">${esc(title)}</div>
+      <div class="row-meta">${esc(meta)}</div>
+      <div class="row-status ${statusClass}">${esc(it.status_text || it.status)} ${pill(it.status, it.status)}</div>
+      ${remainingLine}
+      <div class="row-progress progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
+    </div>
+    <div class="row-actions">${actions}</div>
+  </div>`;
+}
+
+function historyRowHTML(entry) {
+  const title = entry.title || shorten(entry.filepath || entry.url || "", 90) || "(unknown)";
+  const dateText = fmtDate(entry.downloaded_at);
+  const meta = `${dateText} · ${qualityLabel(entry.quality)} · ${entry.status || ""} · ${fmtSizeMiB(entry.size_bytes)}`;
+  const filepath = String(entry.filepath || "");
+  const folder = parentOf(filepath);
+  const statusClass = String(entry.status || "").startsWith("completed") ? "ok" : "err";
+  return `
+  <div class="row">
+    ${thumbHTML(entry.thumb_path || "", "row-thumb")}
+    <div class="row-main">
+      <div class="row-title" title="${esc(title)}">${esc(title)}</div>
+      <div class="row-meta">${esc(meta)}</div>
+      <div class="row-status ${statusClass}">${pill(entry.status || "", entry.status || "completed")}</div>
+    </div>
+    <div class="row-actions">
+      <button class="btn btn-ghost btn-sm" type="button" data-action="hist-open-file" data-path="${esc(filepath)}">Open file</button>
+      <button class="btn btn-ghost btn-sm" type="button" data-action="hist-open-folder" data-folder="${esc(folder)}">Open folder</button>
+    </div>
+  </div>`;
+}
+
+function emptyHTML(text) {
+  return `<div class="empty-state">${esc(text)}</div>`;
+}
+
+/* ---------------- Renderers ---------------- */
+
+function sigChanged(key, value) {
+  const sig = JSON.stringify(value);
+  if (lastSigs[key] === sig) return false;
+  lastSigs[key] = sig;
+  return true;
+}
+
+function renderBadges(snap) {
+  const counts = snap.counts || {};
+  const hist = snap.history || [];
+  const completedCount = hist.filter((e) => String(e.status || "").startsWith("completed")).length;
+  const playlistCount =
+    (snap.items || []).filter((i) => i.is_playlist).length +
+    hist.filter((e) => isPlaylistEntry(e)).length;
+  const setBadge = (id, n) => {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = String(n);
+    el.classList.toggle("badge-empty", !n);
+  };
+  setBadge("badgeDownloads", (counts.active || 0) + (counts.queued || 0));
+  setBadge("badgeCompleted", completedCount || counts.completed || 0);
+  setBadge("badgePlaylists", playlistCount);
+}
+
+function renderStatusbar(snap) {
+  const items = snap.items || [];
+  const activeItem = items.find((i) => i.status === "downloading") || items.find((i) => i.status === "paused");
+  const dot = $("engineDot");
+  const statusEl = $("engineStatus");
+  let dotClass = "dot";
+  let statusText = "Engine Status: Ready";
+  if (snap.install && snap.install.running) {
+    dotClass = "dot busy";
+    statusText = "Engine Status: Installing tools…";
+  } else if (activeItem && activeItem.status === "paused") {
+    dotClass = "dot busy";
+    statusText = "Engine Status: Paused";
+  } else if (activeItem) {
+    dotClass = "dot busy";
+    statusText = "Engine Status: Downloading…";
+  } else if (items.some((i) => i.status === "failed")) {
+    dotClass = "dot error";
+    statusText = "Engine Status: Finished with errors";
+  }
+  if (dot.className !== dotClass) dot.className = dotClass;
+  if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
+
+  const counts = snap.counts || {};
+  const completedCount = (snap.history || []).filter((e) => String(e.status || "").startsWith("completed")).length;
+  const remaining = activeItem ? (activeItem.remaining || activeItem.eta || "—") : "—";
+  const stats = `Speed: ${activeItem && activeItem.speed ? activeItem.speed : "—"} • Downloads Active: ${counts.active || 0} • Completed: ${completedCount || counts.completed || 0} • Remaining: ${shorten(remaining, 42)}`;
+  const statsEl = $("statusStats");
+  if (statsEl.textContent !== stats) statsEl.textContent = stats;
+}
+
+function renderSavePath(snap) {
+  const folder = (snap.config && snap.config.last_folder) || "";
+  const el = $("savePath");
+  if (el.textContent !== folder) el.textContent = folder || "—";
+  el.title = folder;
+}
+
+function renderToolVersions(snap) {
+  const deps = snap.deps;
+  const chip = $("verChip");
+  const tools = $("toolVersions");
+  if (!deps) {
+    chip.textContent = `v${snap.app_version} • tools missing`;
+    tools.textContent = "tools not installed";
+    return;
+  }
+  const ready = Boolean(deps.ready);
+  chip.textContent = `v${snap.app_version} • ${ready ? "yt-dlp + ffmpeg" : "tools missing"}`;
+  const yv = shortVersion("ytdlp", deps.ytdlp);
+  const fv = shortVersion("ffmpeg", deps.ffmpeg);
+  const anyFound = (deps.ytdlp && deps.ytdlp.found) || (deps.ffmpeg && deps.ffmpeg.found);
+  tools.textContent = anyFound ? `yt-dlp ${yv} | ffmpeg ${fv}` : "tools not installed";
+}
+
+function renderDownloads(snap) {
+  const items = (snap.items || []).filter((i) =>
+    ["downloading", "paused", "queued", "failed", "cancelled"].includes(i.status));
+  const activeCount = (snap.items || []).filter((i) => i.status === "downloading" || i.status === "paused").length;
+  $("activeCount").textContent = `(${activeCount} Active)`;
+  if (!sigChanged("downloads", items)) return;
+  $("downloadList").innerHTML = items.length ? items.map(itemRowHTML).join("") : emptyHTML("No downloads in progress. Paste a link above and fetch its info to start.");
+}
+
+function renderCompleted(snap) {
+  const entries = (snap.history || []).filter((e) => String(e.status || "").startsWith("completed"));
+  if (!sigChanged("completed", entries)) return;
+  $("completedList").innerHTML = entries.length ? entries.map(historyRowHTML).join("") : emptyHTML("No completed downloads yet.");
+}
+
+function renderPlaylists(snap) {
+  const items = (snap.items || []).filter((i) => i.is_playlist);
+  const itemFiles = new Set();
+  (snap.items || []).forEach((i) => (i.files || []).forEach((f) => itemFiles.add(String(f))));
+  const entries = (snap.history || []).filter((e) => isPlaylistEntry(e) && !itemFiles.has(String(e.filepath || "")));
+  const combined = { items, entries };
+  if (!sigChanged("playlists", combined)) return;
+  const html = items.map(itemRowHTML).join("") + entries.map(historyRowHTML).join("");
+  $("playlistList").innerHTML = html || emptyHTML("No playlist downloads yet.");
+}
+
+function renderHistory(snap) {
+  const entries = snap.history || [];
+  if (!sigChanged("history", entries)) return;
+  $("historyList").innerHTML = entries.length ? entries.map(historyRowHTML).join("") : emptyHTML("No downloads yet.");
+}
+
+function depPill(dep) {
+  if (!dep) return '<span class="pill dep-pill checking">Checking</span>';
+  if (!dep.found) return '<span class="pill dep-pill missing">Missing</span>';
+  const version = String(dep.version || "").trim();
+  if (!version) return '<span class="pill dep-pill unverified">Unverified</span>';
+  return '<span class="pill dep-pill ready">Ready</span>';
+}
+
+function depDetail(dep) {
+  if (!dep) return "Checking…";
+  if (!dep.found) return dep.detail || "Not found";
+  const version = String(dep.version || "").trim().split("\n")[0];
+  return shorten(version || dep.detail || dep.path || "", 80);
+}
+
+function renderDeps(snap) {
+  const install = snap.install || {};
+  const sigKey = {
+    deps: snap.deps, checking: snap.deps_checking, webview2: snap.webview2,
+    install: { running: install.running, percent: install.percent, error: install.error, done: install.done },
+  };
+  if (sigChanged("depsinstall", sigKey)) {
+    const deps = snap.deps;
+    const rows = [];
+    const addRow = (label, dep) => {
+      rows.push(`<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (dep.version || dep.detail || "") : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`);
+    };
+    if (!deps) {
+      rows.push('<li class="dep-row"><span class="dep-name">Tools</span><span class="dep-detail">Checking…</span><span class="pill dep-pill checking">Checking</span></li>');
+    } else {
+      addRow("Python", deps.python);
+      addRow("WebView", deps.webview);
+      if (snap.webview2 !== null && snap.webview2 !== undefined) {
+        const wv2 = snap.webview2
+          ? { found: true, version: "installed", detail: "Installed" }
+          : { found: false, version: "", detail: "Not installed" };
+        addRow("WebView2", wv2);
+      }
+      addRow("yt-dlp", deps.ytdlp);
+      addRow("ffmpeg", deps.ffmpeg);
+    }
+    $("depList").innerHTML = rows.join("");
+
+    const running = Boolean(install.running);
+    $("installBtn").disabled = running;
+    $("recheckBtn").disabled = running || Boolean(snap.deps_checking);
+    $("cancelInstallBtn").classList.toggle("hidden", !running);
+    const pct = install.percent;
+    $("installBar").style.width = pct == null ? (running ? "100%" : "0%") : `${Math.max(0, Math.min(100, pct))}%`;
+    let statusText = "";
+    if (running) statusText = install.message || "Installing tools…";
+    else if (install.error) statusText = `Error: ${install.error}`;
+    else if (install.done) statusText = install.message || "All tools ready.";
+    else if (snap.deps_checking) statusText = "Checking tools…";
+    else if (deps && deps.ready) statusText = "All tools ready.";
+    else if (deps) statusText = "Download the missing tools or check again.";
+    $("installStatus").textContent = statusText;
+  }
+
+  const msg = install.message || "";
+  if (msg && msg !== lastInstallMessage) {
+    lastInstallMessage = msg;
+    const logEl = $("installLog");
+    logEl.textContent += (logEl.textContent ? "\n" : "") + msg;
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+}
+
+function syncSettingsInputs(snap) {
+  const cfg = snap.config || {};
+  const active = document.activeElement;
+  const syncSelect = (id, value) => {
+    const el = $(id);
+    if (el && active !== el && value != null && el.value !== String(value)) el.value = String(value);
+  };
+  const syncCheck = (id, value) => {
+    const el = $(id);
+    if (el && active !== el) el.checked = Boolean(value);
+  };
+  syncSelect("settingsQuality", cfg.quality);
+  syncSelect("settingsFormat", cfg.container);
+  syncCheck("settingsEmbedSubs", cfg.embed_subtitles);
+  syncCheck("settingsEmbedThumb", cfg.embed_thumbnail);
+  syncCheck("settingsOpenAfter", cfg.open_after);
+  const folderEl = $("settingsFolder");
+  if (folderEl && active !== folderEl && folderEl.value !== String(cfg.last_folder || "")) {
+    folderEl.value = String(cfg.last_folder || "");
+  }
+}
+
+function renderDynamic(snap, force) {
+  if (!snap) return;
+  if (force) lastSigs = {};
+  renderBadges(snap);
+  renderStatusbar(snap);
+  renderSavePath(snap);
+  renderToolVersions(snap);
+  renderDownloads(snap);
+  renderCompleted(snap);
+  renderPlaylists(snap);
+  renderHistory(snap);
+  renderDeps(snap);
+  if (currentPage === "settings") syncSettingsInputs(snap);
+}
+
+async function refreshNow() {
+  const a = api();
+  if (!a || demo) {
+    if (snapshot) renderDynamic(snapshot, true);
+    return;
+  }
+  try {
+    const snap = await a.get_state();
+    if (snap) {
+      snapshot = snap;
+      renderDynamic(snap, true);
+    }
+  } catch (e) { /* next poll retries */ }
+}
+
+/* ---------------- Preview card / fetch ---------------- */
+
+function syncMode() {
+  const isPlaylist = $("modeSelect").value === "playlist";
+  $("rangeStart").disabled = !isPlaylist;
+  $("rangeEnd").disabled = !isPlaylist;
+  document.querySelector(".mode-row").classList.toggle("dimmed", !isPlaylist);
+  updateDownloadLabel();
+}
+
+function updateDownloadLabel() {
+  const btn = $("downloadBtn");
+  const isPlaylist = $("modeSelect").value === "playlist";
+  if (isPlaylist) {
+    btn.textContent = info && info.count ? `Download Playlist (${info.count} items)` : "Download Playlist";
+  } else {
+    btn.textContent = "Download Video";
+  }
+}
+
+function showPreview(data) {
+  info = data;
+  $("previewCard").classList.remove("hidden");
+  $("previewTitle").textContent = data.title || "Untitled";
+  const parts = [];
+  if (data.uploader) parts.push(data.uploader);
+  if (data.duration_label) parts.push(data.duration_label);
+  if (data.count) parts.push(`${data.count} videos`);
+  if (data.is_playlist) parts.push("Playlist");
+  $("previewMeta").textContent = parts.join(" · ");
+  const img = $("previewThumb");
+  const ph = $("previewThumbPh");
+  if (data.thumbnail) {
+    img.src = data.thumbnail;
+    img.hidden = false;
+    ph.style.display = "none";
+    img.onerror = () => {
+      img.hidden = true;
+      ph.style.display = "";
+    };
+  } else {
+    img.hidden = true;
+    img.removeAttribute("src");
+    ph.style.display = "";
+  }
+  $("modeSelect").value = data.is_playlist ? "playlist" : "video";
+  syncMode();
+}
+
+function hidePreview() {
+  info = null;
+  $("previewCard").classList.add("hidden");
+}
+
+async function doFetch() {
+  const url = $("urlInput").value.trim();
+  if (!url) {
+    showToast("Enter a video or playlist link first.", true);
+    return;
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    showToast("Link must start with http:// or https://.", true);
+    return;
+  }
+  const btn = $("fetchBtn");
+  const original = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = "Fetching…";
+  try {
+    let result;
+    const a = api();
+    if (demo || !a) {
+      result = {
+        title: "Sample video title from URL",
+        uploader: "Demo Channel",
+        duration_label: "12:34",
+        thumbnail: "",
+        is_playlist: /[?&]list=/.test(url),
+        count: /[?&]list=/.test(url) ? 12 : null,
+        error: null,
+      };
+    } else {
+      result = await a.fetch_info(url);
+    }
+    if (result && result.error) {
+      showToast(result.error, true);
+      hidePreview();
+      return;
+    }
+    if (result) showPreview(result);
+  } catch (err) {
+    showToast(String(err && err.message ? err.message : err), true);
+  } finally {
+    btn.disabled = false;
+    btn.innerHTML = original;
+  }
+}
+
+async function doDownload() {
+  const url = $("urlInput").value.trim();
+  if (!url) {
+    showToast("Enter a video or playlist link first.", true);
+    return;
+  }
+  const a = api();
+  if (demo || !a) {
+    showToast("Demo mode — connect the app to download.");
+    return;
+  }
+  const payload = {
+    url,
+    quality: $("qualitySelect").value,
+    container: $("formatSelect").value,
+    mode: $("modeSelect").value,
+    start: $("rangeStart").value || null,
+    end: $("rangeEnd").value || null,
+    save_dir: (snapshot && snapshot.config && snapshot.config.last_folder) || "",
+    open_after: $("openAfter").checked,
+    embed_thumbnail: $("embedThumb").checked,
+    embed_subtitles: $("embedSubs").checked,
+    info: info
+      ? { title: info.title, thumbnail: info.thumbnail, is_playlist: Boolean(info.is_playlist) }
+      : null,
+  };
+  try {
+    const result = await a.add_download(payload);
+    if (result && result.error) {
+      showToast(result.error, true);
+      return;
+    }
+    await a.start_downloads();
+    showToast("Added to the download list.");
+    $("urlInput").value = "";
+    $("rangeStart").value = "";
+    $("rangeEnd").value = "";
+    hidePreview();
+    showPage("downloads");
+    await refreshNow();
+  } catch (err) {
+    showToast(String(err && err.message ? err.message : err), true);
+  }
+}
+
+/* ---------------- Logs modal ---------------- */
+
+async function pollLogsOnce() {
+  const a = api();
+  if (!a) return;
+  try {
+    const res = await a.get_logs(logsOffset);
+    if (!res) return;
+    if (res.total < logsOffset) {
+      $("logsPre").textContent = "";
+      logsOffset = 0;
+      const retry = await a.get_logs(0);
+      if (retry && retry.lines && retry.lines.length) {
+        $("logsPre").textContent = retry.lines.join("\n") + "\n";
+      }
+      logsOffset = retry ? retry.total : 0;
+      $("logsPre").scrollTop = $("logsPre").scrollHeight;
+      return;
+    }
+    if (res.lines && res.lines.length) {
+      $("logsPre").textContent += res.lines.join("\n") + "\n";
+      $("logsPre").scrollTop = $("logsPre").scrollHeight;
+    }
+    logsOffset = res.total;
+  } catch (e) { /* keep polling */ }
+}
+
+async function openLogs() {
+  $("logsModal").classList.remove("hidden");
+  logsOpen = true;
+  $("logsPre").textContent = "";
+  logsOffset = 0;
+  if (demo || !api()) {
+    $("logsPre").textContent = "Demo mode — the app log will appear here.\nDownload started: https://www.youtube.com/watch?v=demo1\nAll tools ready.";
+    return;
+  }
+  await pollLogsOnce();
+  if (logsTimer) clearInterval(logsTimer);
+  logsTimer = setInterval(pollLogsOnce, 500);
+}
+
+function closeLogs() {
+  logsOpen = false;
+  $("logsModal").classList.add("hidden");
+  if (logsTimer) {
+    clearInterval(logsTimer);
+    logsTimer = null;
+  }
+}
+
+/* ---------------- Static control bindings ---------------- */
+
+function bindControls() {
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => showPage(btn.dataset.page));
+  });
+  $("settingsGearBtn").addEventListener("click", () => showPage("settings"));
+
+  $("themeLight").addEventListener("click", async () => {
+    applyTheme("light");
+    const a = api();
+    if (a && !demo) {
+      try { await a.set_theme("light"); } catch (e) { /* local theme still applies */ }
+      refreshNow();
+    }
+  });
+  $("themeDark").addEventListener("click", async () => {
+    applyTheme("dark");
+    const a = api();
+    if (a && !demo) {
+      try { await a.set_theme("dark"); } catch (e) { /* local theme still applies */ }
+      refreshNow();
+    }
+  });
+
+  $("fetchBtn").addEventListener("click", doFetch);
+  $("downloadBtn").addEventListener("click", doDownload);
+  $("urlInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") doFetch();
+  });
+  $("modeSelect").addEventListener("change", syncMode);
+
+  $("pasteBtn").addEventListener("click", async () => {
+    const fallback = async () => {
+      const a = api();
+      if (a && typeof a.paste_text === "function") {
+        try {
+          const text = await a.paste_text();
+          if (text) $("urlInput").value = String(text).trim();
+          return;
+        } catch (e) { /* fall through to toast */ }
+      }
+      showToast("Clipboard access is unavailable — press Ctrl+V in the URL box.", true);
+    };
+    if (navigator.clipboard && navigator.clipboard.readText) {
+      try {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          $("urlInput").value = text.trim();
+          return;
+        }
+      } catch (e) {
+        await fallback();
+        return;
+      }
+    }
+    await fallback();
+  });
+
+  $("pauseAllBtn").addEventListener("click", async () => {
+    const a = api();
+    if (!a || demo) return;
+    try { await a.pause_all(); } catch (e) { /* refresh below */ }
+    refreshNow();
+  });
+  $("cancelAllBtn").addEventListener("click", async () => {
+    const a = api();
+    if (!a || demo) return;
+    try { await a.cancel_all(); } catch (e) { /* refresh below */ }
+    refreshNow();
+  });
+
+  const doBrowse = async () => {
+    const a = api();
+    if (!a || demo) {
+      showToast("Demo mode — folder browsing is unavailable here.");
+      return;
+    }
+    try {
+      const path = await a.browse_folder();
+      if (path) {
+        $("settingsFolder").value = path;
+        await refreshNow();
+      }
+    } catch (e) {
+      showToast(String(e && e.message ? e.message : e), true);
+    }
+  };
+  $("browseBtn").addEventListener("click", doBrowse);
+  $("settingsBrowse").addEventListener("click", doBrowse);
+
+  const savePartial = async (payload) => {
+    const a = api();
+    if (!a || demo) return;
+    try {
+      await a.save_settings(payload);
+    } catch (e) { /* config syncs on next poll */ }
+  };
+  $("settingsQuality").addEventListener("change", (e) => {
+    $("qualitySelect").value = e.target.value;
+    savePartial({ quality: e.target.value });
+  });
+  $("settingsFormat").addEventListener("change", (e) => {
+    $("formatSelect").value = e.target.value;
+    savePartial({ container: e.target.value });
+  });
+  $("qualitySelect").addEventListener("change", (e) => {
+    $("settingsQuality").value = e.target.value;
+    savePartial({ quality: e.target.value });
+  });
+  $("formatSelect").addEventListener("change", (e) => {
+    $("settingsFormat").value = e.target.value;
+    savePartial({ container: e.target.value });
+  });
+  $("settingsEmbedSubs").addEventListener("change", (e) => {
+    $("embedSubs").checked = e.target.checked;
+    savePartial({ embed_subtitles: e.target.checked });
+  });
+  $("settingsEmbedThumb").addEventListener("change", (e) => {
+    $("embedThumb").checked = e.target.checked;
+    savePartial({ embed_thumbnail: e.target.checked });
+  });
+  $("settingsOpenAfter").addEventListener("change", (e) => {
+    $("openAfter").checked = e.target.checked;
+    savePartial({ open_after: e.target.checked });
+  });
+  $("embedSubs").addEventListener("change", (e) => {
+    $("settingsEmbedSubs").checked = e.target.checked;
+    savePartial({ embed_subtitles: e.target.checked });
+  });
+  $("embedThumb").addEventListener("change", (e) => {
+    $("settingsEmbedThumb").checked = e.target.checked;
+    savePartial({ embed_thumbnail: e.target.checked });
+  });
+  $("openAfter").addEventListener("change", (e) => {
+    $("settingsOpenAfter").checked = e.target.checked;
+    savePartial({ open_after: e.target.checked });
+  });
+  $("settingsFolder").addEventListener("change", (e) => {
+    const value = e.target.value.trim();
+    if (value) savePartial({ last_folder: value });
+  });
+
+  $("recheckBtn").addEventListener("click", async () => {
+    const a = api();
+    if (a && !demo) {
+      try { await a.start_dep_check(); } catch (e) { /* poll refreshes */ }
+      setTimeout(refreshNow, 700);
+    }
+  });
+  $("installBtn").addEventListener("click", async () => {
+    const a = api();
+    if (!a || demo) return;
+    try { await a.start_install(); } catch (e) { /* poll refreshes */ }
+    refreshNow();
+  });
+  $("cancelInstallBtn").addEventListener("click", async () => {
+    const a = api();
+    if (!a || demo) return;
+    try { await a.cancel_install(); } catch (e) { /* poll refreshes */ }
+    refreshNow();
+  });
+
+  $("openLogsBtn").addEventListener("click", openLogs);
+  $("logsCloseBtn").addEventListener("click", closeLogs);
+  $("logsCloseX").addEventListener("click", closeLogs);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && logsOpen) closeLogs();
+  });
+
+  $("clearHistoryBtn").addEventListener("click", async () => {
+    const btn = $("clearHistoryBtn");
+    if (!clearArmed) {
+      clearArmed = true;
+      btn.textContent = "Click again to confirm";
+      btn.classList.add("btn-armed");
+      if (clearTimer) clearTimeout(clearTimer);
+      clearTimer = setTimeout(() => {
+        clearArmed = false;
+        btn.textContent = "Clear history";
+        btn.classList.remove("btn-armed");
+      }, 3000);
+      return;
+    }
+    clearArmed = false;
+    btn.textContent = "Clear history";
+    btn.classList.remove("btn-armed");
+    if (clearTimer) clearTimeout(clearTimer);
+    const a = api();
+    if (a && !demo) {
+      try { await a.clear_history_api(); } catch (e) { /* poll refreshes */ }
+    }
+    $("historyMsg").textContent = "History cleared.";
+    await refreshNow();
+  });
+
+  document.addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+    const a = api();
+    if (!a || demo) {
+      if (action.startsWith("hist-open") || action.startsWith("open-")) {
+        showToast("Demo mode — files cannot be opened here.");
+      }
+      return;
+    }
+    try {
+      if (action === "hist-open-file") {
+        const res = await a.open_any(btn.dataset.path || "");
+        if (res && res.error) {
+          $("historyMsg").textContent = res.error;
+          showToast(res.error, true);
+        }
+        return;
+      }
+      if (action === "hist-open-folder") {
+        const res = await a.open_any(btn.dataset.folder || "");
+        if (res && res.error) {
+          $("historyMsg").textContent = res.error;
+          showToast(res.error, true);
+        }
+        return;
+      }
+      const id = parseInt(btn.dataset.id, 10);
+      if (action === "open-file") {
+        const it = snapshot && (snapshot.items || []).find((i) => i.id === id);
+        if (it && it.files && it.files[0]) {
+          const res = await a.open_any(it.files[0]);
+          if (res && res.error) showToast(res.error, true);
+        }
+        return;
+      }
+      if (action === "open-folder") {
+        let folder = btn.dataset.folder || "";
+        const it = snapshot && (snapshot.items || []).find((i) => i.id === id);
+        if (it && it.files && it.files[0]) folder = parentOf(it.files[0]) || folder;
+        if (folder) {
+          const res = await a.open_any(folder);
+          if (res && res.error) showToast(res.error, true);
+        }
+        return;
+      }
+      if (action === "pause") await a.pause_item(id);
+      else if (action === "resume") await a.resume_item(id);
+      else if (action === "cancel") await a.cancel_item(id);
+      else if (action === "remove") await a.remove_item(id);
+      else if (action === "retry") {
+        await a.retry_item(id);
+        showToast("Queued again.");
+      }
+    } catch (err) {
+      showToast(String(err && err.message ? err.message : err), true);
+    }
+    refreshNow();
+  });
+}
+
+/* ---------------- Boot ---------------- */
+
+function syncPreviewDefaults(snap) {
+  const cfg = (snap && snap.config) || {};
+  if (cfg.quality) $("qualitySelect").value = String(cfg.quality);
+  if (cfg.container) $("formatSelect").value = String(cfg.container);
+  $("embedSubs").checked = Boolean(cfg.embed_subtitles);
+  $("embedThumb").checked = Boolean(cfg.embed_thumbnail);
+  $("openAfter").checked = Boolean(cfg.open_after);
+}
+
+async function startReal() {
+  if (realStarted) return;
+  realStarted = true;
+  demo = false;
+  let saved = null;
+  try {
+    saved = localStorage.getItem("streamget-theme");
+  } catch (e) { /* ignore */ }
+  try {
+    snapshot = await api().get_state();
+  } catch (e) {
+    realStarted = false;
+    setTimeout(startReal, 800);
+    return;
+  }
+  if (queryTheme) applyThemeVisual(queryTheme);
+  else if (saved) applyTheme(saved);
+  else if (snapshot && snapshot.config) applyTheme(snapshot.config.theme);
+  syncPreviewDefaults(snapshot);
+  renderDynamic(snapshot, true);
+  setInterval(async () => {
+    if (pollBusy || demo) return;
+    pollBusy = true;
+    try {
+      const snap = await api().get_state();
+      if (snap) {
+        snapshot = snap;
+        renderDynamic(snap);
+      }
+    } catch (e) { /* next tick retries */ }
+    pollBusy = false;
+  }, 300);
+}
+
+function startDemo() {
+  if (demoStarted) return;
+  demoStarted = true;
+  demo = true;
+  snapshot = demoSnapshot();
+  let saved = null;
+  try {
+    saved = localStorage.getItem("streamget-theme");
+  } catch (e) { /* ignore */ }
+  if (queryTheme) applyThemeVisual(queryTheme);
+  else applyTheme(saved || (snapshot.config && snapshot.config.theme) || "dark");
+  syncPreviewDefaults(snapshot);
+  renderDynamic(snapshot, true);
+  showPreview({
+    title: "Lo-fi beats to relax and study — 24/7 radio",
+    uploader: "Demo Channel",
+    duration_label: "12:34",
+    thumbnail: "",
+    is_playlist: false,
+    count: null,
+    error: null,
+  });
+}
+
+function boot() {
+  queryTheme = themeFromQuery();
+  let saved = null;
+  try {
+    saved = localStorage.getItem("streamget-theme");
+  } catch (e) { /* ignore */ }
+  if (queryTheme) applyThemeVisual(queryTheme);
+  else applyTheme(saved || "dark");
+  bindControls();
+  syncMode();
+  if (api()) {
+    startReal();
+  } else {
+    window.addEventListener("pywebviewready", startReal, { once: true });
+    setTimeout(() => {
+      if (!api()) startDemo();
+      else startReal();
+    }, 1000);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", boot);

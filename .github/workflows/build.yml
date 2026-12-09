@@ -15,9 +15,9 @@ concurrency:
 jobs:
   # Windows: one direct portable StreamGet.exe that runs when double-clicked.
   # Thin package (v2.2): no installer is created and no shortcuts are made.
-  # yt-dlp and ffmpeg are intentionally NOT installed or bundled here; the
-  # first-run onboarding wizard downloads them portably into the per-user
-  # app-data folder, so only PyInstaller is needed to build the EXE.
+  # yt-dlp, ffmpeg, and the pywebview interface libraries are intentionally
+  # NOT installed or bundled here; first launch downloads them portably into
+  # the per-user app-data folder, so only PyInstaller is needed for the EXE.
   build-windows:
     runs-on: windows-latest
     steps:
@@ -35,7 +35,7 @@ jobs:
         run: pip install pyinstaller
 
       - name: Build portable EXE with PyInstaller
-        run: pyinstaller --onefile --windowed --name StreamGet --icon logo.ico --add-data "logo.ico;." --add-data "logo.png;." --exclude-module yt_dlp downloader.py
+        run: pyinstaller --onefile --windowed --name StreamGet --icon logo.ico --add-data "logo.ico;." --add-data "logo.png;." --add-data "webui;." --exclude-module yt_dlp downloader.py
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
@@ -61,14 +61,15 @@ jobs:
             - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu.
 
             ### First run
-            Neither package bundles yt-dlp or ffmpeg. On first run, the setup wizard checks for them and downloads any missing tools (about 60 MB) into your user folder. No administrator rights are needed for those downloads.
+            Neither package bundles yt-dlp, ffmpeg, or the pywebview interface libraries. On first launch StreamGet installs any missing pieces into your user folder (yt-dlp/ffmpeg about 60 MB; Microsoft Edge WebView2 is preinstalled on most Windows 10/11 systems and is installed only if missing). No administrator rights are needed for those downloads.
 
   # Linux: a .deb that ships the Python source scripts directly (no
   # freezing step on Linux) plus a launcher, a desktop entry, and an icon. The desktop
   # entry puts StreamGet in the app menu only; nothing is written to any
   # Desktop folder. Like the EXE, this is a thin package: the control file
-  # depends only on python3 and python3-tk, and yt-dlp/ffmpeg are fetched
-  # portably by onboarding (or found on PATH).
+  # depends on python3 plus PyGObject/WebKitGTK (with version alternatives),
+  # and yt-dlp/ffmpeg plus the pywebview libraries are fetched on first run
+  # (or found on PATH).
   build-linux:
     runs-on: ubuntu-latest
     steps:
@@ -80,18 +81,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      # python3-tk is needed so the import sanity check below can import the
-      # UI modules (import-only; no Tk window is created).
-      - name: Install Tkinter system package
-        run: sudo apt-get update && sudo apt-get install -y python3-tk
-
       # Fail the build early if any shipped module is broken. Import-only:
-      # importing these modules does not instantiate Tk. Uses system python3
-      # (served by the apt python3-tk package), not setup-python's python.
+      # web_api and downloader must import without a display or Tk, and
+      # python3 itself must exist for the launcher and the sanity check.
       - name: Sanity check (compile and imports)
         run: |
-          python3 -m py_compile downloader.py main_window.py onboarding.py theme.py engine.py deps.py app_paths.py
-          python3 -c "import deps, engine, app_paths, theme, onboarding, main_window, downloader; print('imports ok')"
+          python3 -m py_compile downloader.py web_api.py engine.py deps.py app_paths.py
+          python3 -c "import deps, engine, app_paths, web_api, downloader; print('imports ok')"
 
       - name: Assemble deb package tree
         run: |
@@ -102,7 +98,9 @@ jobs:
           mkdir -p deb_pkg/DEBIAN
           chmod 755 deb_pkg/DEBIAN
 
-          cp downloader.py main_window.py onboarding.py theme.py engine.py deps.py app_paths.py deb_pkg/usr/share/streamget/
+          cp downloader.py web_api.py app_paths.py deps.py engine.py deb_pkg/usr/share/streamget/
+          mkdir -p deb_pkg/usr/share/streamget/webui
+          cp webui/index.html webui/styles.css webui/app.js deb_pkg/usr/share/streamget/webui/
 
           cat > deb_pkg/usr/bin/streamget <<'EOF'
           #!/bin/sh
@@ -126,14 +124,15 @@ jobs:
           StartupWMClass=StreamGet
           EOF
 
-          # No ffmpeg/yt-dlp Depends: onboarding downloads them portably into
-          # the user folder, and PATH installs are detected too.
+          # No ffmpeg/yt-dlp Depends: first run downloads them portably into
+          # the user folder, and PATH installs are detected too. WebKitGTK is
+          # the system webview backend (alternatives cover distro versions).
           cat > deb_pkg/DEBIAN/control <<'EOF'
           Package: streamget
           Version: 2.2.0
           Architecture: all
           Maintainer: Md. Imran Ali <imran.28279@gmail.com>
-          Depends: python3, python3-tk
+          Depends: python3, python3-tk, python3-gi, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0 | gir1.2-webkit2-6.0
           Description: StreamGet Video Downloader
            Download videos and playlists (YouTube and more) with a quality picker,
            playlist ranges, a download queue and history. On first run StreamGet
@@ -199,4 +198,4 @@ jobs:
             - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu.
 
             ### First run
-            Neither package bundles yt-dlp or ffmpeg. On first run, the setup wizard checks for them and downloads any missing tools (about 60 MB) into your user folder. No administrator rights are needed for those downloads.
+            Neither package bundles yt-dlp, ffmpeg, or the pywebview interface libraries. On first launch StreamGet installs any missing pieces into your user folder (yt-dlp/ffmpeg about 60 MB; Microsoft Edge WebView2 is preinstalled on most Windows 10/11 systems and is installed only if missing). No administrator rights are needed for those downloads.

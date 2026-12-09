@@ -122,6 +122,34 @@ if mode == "slow_for_cancel":
         time.sleep(0.1)
         i += 1
 
+if mode == "silent_loop":
+    # prints destination + one progress line, then goes silent (simulates merge/buffered phase)
+    print(f"[download] Destination: {dest}", flush=True)
+    emit_progress("12.0%")
+    # silent forever
+    while True:
+        time.sleep(0.2)
+
+if mode == "pausable":
+    final = out_dir / filename
+    part = out_dir / (filename + ".part")
+    if part.exists():
+        data = part.read_bytes() + b"rest"
+        final.write_bytes(data)
+        print(f"[download] Destination: {final}", flush=True)
+        emit_progress("100.0%")
+        print(f"STREAMGET_FILE:{final}", flush=True)
+        sys.exit(0)
+    else:
+        part.write_bytes(b"start-")
+        print(f"[download] Destination: {final}", flush=True)
+        i = 0
+        while True:
+            pct = min(99.0, i * 5.0)
+            print(f"[download]  {pct:.1f}% of ~10.00MiB at 1.00MiB/s ETA 00:30", flush=True)
+            time.sleep(0.1)
+            i += 1
+
 print("ERROR: unknown fake mode", flush=True)
 sys.exit(2)
 '''
@@ -462,3 +490,134 @@ class TestCancel:
         assert any("cancel" in e.lower() for e in result.errors)
         # finished event emitted
         assert any(e.type == "finished" for e in events)
+
+class TestCancelPause:
+    def test_cancel_during_silence(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "silent_loop")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        cancel = threading.Event()
+
+        result_holder = {}
+
+        def run():
+            result_holder["res"] = engine.download(req, cancel)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        # wait for first progress
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            if any(e.type == "progress" for e in events):
+                break
+            time.sleep(0.05)
+        assert any(e.type == "progress" for e in events), "no progress seen"
+
+        cancel.set()
+        t.join(timeout=4)
+        assert not t.is_alive(), "download thread did not stop after cancel"
+        result = result_holder["res"]
+        assert result.ok is False
+        assert any("cancel" in (err.lower()) for err in result.errors)
+
+    def test_pause_resume(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        filename = "video (1080p).mp4"
+        wrapper = tmp_path / "wrapper_pausable.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import os, sys, runpy\n"
+            f"os.environ['FAKE_YTDLP_MODE'] = 'pausable'\n"
+            f"os.environ['FAKE_OUT_DIR'] = {str(env_out)!r}\n"
+            f"os.environ['FAKE_FILENAME'] = {filename!r}\n"
+            f"runpy.run_path({str(fake)!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(
+            url="https://example.com/watch?v=abc",
+            save_dir=env_out,
+            ytdlp_cmd=[sys.executable, str(wrapper)],
+        )
+        events, on_event = collect_events()
+        pause_ev = threading.Event()
+        pause_ev.set()
+        engine = DownloaderEngine(on_event)
+        cancel = threading.Event()
+        result_holder = {}
+
+        def run():
+            result_holder["res"] = engine.download(req, cancel, pause_ev)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        part = env_out / (filename + ".part")
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            if part.exists():
+                break
+            time.sleep(0.05)
+        assert part.exists(), "fake did not create part file"
+
+        assert engine.pause() is True
+        # engine.pause should have cleared the same pause event
+        assert not pause_ev.is_set()
+
+        time.sleep(0.6)
+        assert t.is_alive(), "download should be waiting while paused"
+
+        engine.resume()
+        assert pause_ev.is_set()
+        t.join(timeout=8)
+        assert not t.is_alive(), "download did not finish after resume"
+
+        result = result_holder["res"]
+        assert result.ok is True
+        assert result.succeeded == 1
+        assert result.failed == 0
+        final = env_out / filename
+        assert final.exists()
+        assert final.read_bytes() == b"start-rest"
+
+    def test_pause_before_download_returns_false(self):
+        engine = DownloaderEngine(lambda e: None)
+        assert engine.pause() is False
+        assert engine.resume() is False
+
+
+class TestBuildCommandFlags:
+    def test_embed_and_no_playlist_flags(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/v",
+            save_dir=tmp_path,
+            quality="1080",
+            container="mp4",
+            ytdlp_cmd=["yt-dlp"],
+            embed_thumbnail=True,
+            embed_subtitles=True,
+            no_playlist=True,
+        )
+        cmd = build_command(req)
+        # embed thumbnail
+        assert "--write-thumbnail" in cmd
+        assert "--embed-thumbnail" in cmd
+        # subs
+        assert "--write-subs" in cmd
+        assert "--embed-subs" in cmd
+        si = cmd.index("--sub-langs")
+        assert cmd[si + 1] == "en.*,.*"
+        # no-playlist before --
+        dashdash = cmd.index("--")
+        npi = cmd.index("--no-playlist")
+        assert npi < dashdash
+
+        # absent by default
+        req2 = DownloadRequest(url="https://example.com/v", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"])
+        cmd2 = build_command(req2)
+        assert "--embed-thumbnail" not in cmd2
+        assert "--embed-subs" not in cmd2
+        assert "--no-playlist" not in cmd2

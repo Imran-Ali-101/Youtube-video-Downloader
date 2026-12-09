@@ -143,6 +143,9 @@ class DownloadRequest:
     ytdlp_cmd: list[str] = field(default_factory=lambda: ["yt-dlp"])
     ffmpeg_path: Path | None = None
     overwrite: bool = False
+    embed_thumbnail: bool = False
+    embed_subtitles: bool = False
+    no_playlist: bool = False
 
 
 @dataclass
@@ -229,6 +232,13 @@ def build_command(req: DownloadRequest) -> list[str]:
         end = req.playlist_end if req.playlist_end is not None else ""
         cmd += ["--playlist-items", f"{start}-{end}", "--ignore-errors"]
 
+    if req.embed_thumbnail:
+        cmd += ["--write-thumbnail", "--embed-thumbnail"]
+    if req.embed_subtitles:
+        cmd += ["--write-subs", "--embed-subs", "--sub-langs", "en.*,.*"]
+    if req.no_playlist:
+        cmd += ["--no-playlist"]
+
     if req.overwrite:
         cmd += ["--force-overwrites"]
     else:
@@ -295,43 +305,56 @@ def parse_progress_line(line: str) -> Event | None:
 
 
 class DownloaderEngine:
-    pause_supported: bool = os.name == "posix"
+    pause_supported: bool = True
 
     def __init__(self, on_event: Callable[[Event], None]):
         self._on_event = on_event
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self._active_pause_event: threading.Event | None = None
+        self._active_cancel_event: threading.Event | None = None
 
     def _emit(self, event: Event) -> None:
         self._on_event(event)
 
     def pause(self) -> bool:
         with self._lock:
-            proc = self._proc
-        if proc is None or proc.poll() is not None:
+            ev = self._active_pause_event
+            active = ev is not None
+        if not active or ev is None:
             return False
-        if os.name == "posix":
-            try:
-                os.kill(proc.pid, signal.SIGSTOP)
-                return True
-            except Exception:
-                return False
-        return False
+        ev.clear()
+        return True
 
     def resume(self) -> bool:
         with self._lock:
-            proc = self._proc
-        if proc is None or proc.poll() is not None:
+            ev = self._active_pause_event
+            active = ev is not None
+        if not active or ev is None:
             return False
-        if os.name == "posix":
-            try:
-                os.kill(proc.pid, signal.SIGCONT)
-                return True
-            except Exception:
-                return False
-        return False
+        ev.set()
+        return True
 
-    def download(self, req: DownloadRequest, cancel_event: threading.Event) -> DownloadResult:
+    def _terminate(self, proc: subprocess.Popen[str]) -> None:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+
+    def download(self, req: DownloadRequest, cancel_event: threading.Event, pause_event: threading.Event | None = None) -> DownloadResult:
         """Run a download. Blocking; call from a worker thread.
 
         Never raises for download failures; returns a DownloadResult describing outcome.
@@ -345,10 +368,16 @@ class DownloaderEngine:
         last_nonempty: str | None = None
         current_filename = ""
         returncode: int | None = None
+        final_returncode: int | None = None
         merger_candidates: list[str] = []
         unresolved_markers: list[str] = []
         counted: set[str] = set()
         start_time = time.time()
+
+        pause_ev = pause_event if pause_event is not None else self._pause_event
+        with self._lock:
+            self._active_pause_event = pause_ev
+            self._active_cancel_event = cancel_event
 
         def add_error(msg: str) -> None:
             nonlocal failed, last_error
@@ -361,10 +390,17 @@ class DownloaderEngine:
             last_error = msg
             failed += 1
 
+        def make_result(rc: int | None) -> DownloadResult:
+            return DownloadResult(succeeded=succeeded, failed=failed, files=files, errors=errors, returncode=rc)
+
         if cancel_event.is_set():
             add_error("Cancelled")
-            res = DownloadResult(succeeded=succeeded, failed=failed, files=files, errors=errors, returncode=None)
+            res = make_result(None)
             self._emit(Event(type="finished", message="Cancelled"))
+            with self._lock:
+                self._active_pause_event = None
+                self._active_cancel_event = None
+                self._proc = None
             return res
 
         try:
@@ -372,64 +408,32 @@ class DownloaderEngine:
         except Exception as e:
             msg = str(e)
             add_error(msg)
-            res = DownloadResult(succeeded=succeeded, failed=failed, files=files, errors=errors, returncode=None)
+            res = make_result(None)
             self._emit(Event(type="error", message=msg))
             self._emit(Event(type="finished", message=msg))
+            with self._lock:
+                self._active_pause_event = None
+                self._active_cancel_event = None
             return res
 
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                **subprocess_no_window(),
-            )
-        except Exception as e:
-            msg = f"Failed to start downloader: {e}"
-            add_error(msg)
-            res = DownloadResult(succeeded=succeeded, failed=failed, files=files, errors=errors, returncode=None)
-            self._emit(Event(type="error", message=msg))
-            self._emit(Event(type="finished", message=msg))
-            return res
+            from queue import Empty, Queue
+            from app_paths import child_env
 
-        with self._lock:
-            self._proc = proc
+            nonlocal_succeeded = [succeeded]
+            cancelled = False
+            final_returncode = None
 
-        cancelled = False
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                clean = _strip_ansi(line).rstrip("\n").rstrip("\r")
+            def handle_line(clean: str) -> None:
+                nonlocal last_nonempty, current_filename
                 if clean.strip():
                     last_nonempty = clean
-
-                if cancel_event.is_set():
-                    cancelled = True
-                    try:
-                        proc.terminate()
-                    except Exception:
-                        pass
-                    try:
-                        proc.wait(timeout=3)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        try:
-                            proc.wait(timeout=3)
-                        except Exception:
-                            pass
-                    break
 
                 parsed = parse_progress_line(clean)
                 if parsed is None:
                     if clean:
                         self._emit(Event(type="log", message=clean))
-                    continue
+                    return
 
                 if parsed.type == "log":
                     if parsed.filename:
@@ -437,13 +441,13 @@ class DownloaderEngine:
                     if parsed.filepath and clean.startswith("[Merger]"):
                         merger_candidates.append(parsed.filepath)
                     self._emit(parsed)
-                    continue
+                    return
 
                 if parsed.type == "progress":
                     if not parsed.filename and current_filename:
                         parsed.filename = current_filename
                     self._emit(parsed)
-                    continue
+                    return
 
                 if parsed.type == "file_finished":
                     path_str = parsed.filepath
@@ -452,60 +456,193 @@ class DownloaderEngine:
                         resolved = str(p)
                         if resolved not in counted:
                             counted.add(resolved)
-                            succeeded += 1
+                            nonlocal_succeeded[0] += 1
                             files.append(resolved)
                             self._emit(Event(type="file_finished", filepath=resolved, filename=p.name, message=clean))
-                        # if already counted, ignore duplicate marker
                     else:
-                        # defer resolution until process finishes (merged files may replace components)
                         unresolved_markers.append(path_str)
-                    continue
+                    return
 
                 if parsed.type == "error":
                     add_error(parsed.message)
                     self._emit(parsed)
-                    continue
+                    return
 
-                # fallback (should not happen)
                 self._emit(parsed)
 
-            # Drain remaining output after cancel/loop end to avoid zombies? proc already handled on cancel.
-            if cancelled:
-                # ensure process is reaped
+            def cleanup_active() -> None:
+                with self._lock:
+                    self._active_pause_event = None
+                    self._active_cancel_event = None
+                    self._proc = None
+
+            def wait_paused_or_cancelled() -> str:
+                # returns 'cancelled' or 'resumed'
+                while True:
+                    if cancel_event.is_set():
+                        return "cancelled"
+                    if pause_ev.is_set():
+                        return "resumed"
+                    time.sleep(0.05)
+
+            # initial pause gate
+            if not pause_ev.is_set():
+                self._emit(Event(type="log", message="Paused. The download will resume when you press Resume."))
+                state = wait_paused_or_cancelled()
+                if state == "cancelled":
+                    add_error("Cancelled")
+                    res = make_result(None)
+                    self._emit(Event(type="finished", message="Cancelled"))
+                    cleanup_active()
+                    return res
+                self._emit(Event(type="log", message="Resuming download…"))
+
+            while True:
+                if cancel_event.is_set():
+                    cancelled = True
+                    add_error("Cancelled")
+                    res = make_result(None)
+                    self._emit(Event(type="finished", message="Cancelled"))
+                    cleanup_active()
+                    return res
+
+                if not pause_ev.is_set():
+                    self._emit(Event(type="log", message="Paused. The download will resume when you press Resume."))
+                    state = wait_paused_or_cancelled()
+                    if state == "cancelled":
+                        cancelled = True
+                        add_error("Cancelled")
+                        res = make_result(None)
+                        self._emit(Event(type="finished", message="Cancelled"))
+                        cleanup_active()
+                        return res
+                    self._emit(Event(type="log", message="Resuming download…"))
+                    continue
+
                 try:
-                    proc.wait(timeout=3)
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=child_env(),
+                        **subprocess_no_window(),
+                    )
+                except Exception as e:
+                    msg = f"Failed to start downloader: {e}"
+                    add_error(msg)
+                    res = make_result(None)
+                    self._emit(Event(type="error", message=msg))
+                    self._emit(Event(type="finished", message=msg))
+                    cleanup_active()
+                    return res
+
+                with self._lock:
+                    self._proc = proc
+
+                line_queue: Queue[str | None] = Queue()
+
+                def reader() -> None:
+                    try:
+                        assert proc.stdout is not None
+                        for line in proc.stdout:
+                            line_queue.put(line)
+                    except Exception:
+                        pass
+                    finally:
+                        line_queue.put(None)
+
+                t = threading.Thread(target=reader, daemon=True)
+                t.start()
+
+                intentional_pause = False
+                natural_end = False
+                while True:
+                    try:
+                        line = line_queue.get(timeout=0.1)
+                    except Empty:
+                        if cancel_event.is_set():
+                            cancelled = True
+                            self._terminate(proc)
+                            break
+                        if not pause_ev.is_set():
+                            intentional_pause = True
+                            self._terminate(proc)
+                            break
+                        continue
+
+                    if line is None:
+                        natural_end = True
+                        break
+
+                    # check flags before processing a line
+                    if cancel_event.is_set():
+                        cancelled = True
+                        self._terminate(proc)
+                        break
+                    if not pause_ev.is_set():
+                        intentional_pause = True
+                        self._terminate(proc)
+                        break
+
+                    clean = _strip_ansi(line).rstrip("\n").rstrip("\r")
+                    handle_line(clean)
+
+                # wait for reader to finish
+                try:
+                    t.join(timeout=2)
+                except Exception:
+                    pass
+
+                if cancelled:
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                    add_error("Cancelled")
+                    res = make_result(proc.poll())
+                    self._emit(Event(type="finished", message="Cancelled"))
+                    cleanup_active()
+                    return res
+
+                if intentional_pause:
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
+                    self._emit(Event(type="log", message="Paused. The download will resume when you press Resume."))
+                    state = wait_paused_or_cancelled()
+                    if state == "cancelled":
+                        add_error("Cancelled")
+                        res = make_result(proc.poll())
+                        self._emit(Event(type="finished", message="Cancelled"))
+                        cleanup_active()
+                        return res
+                    self._emit(Event(type="log", message="Resuming download…"))
+                    # relaunch: continue outer loop
+                    continue
+
+                # natural end
+                try:
+                    final_returncode = proc.wait(timeout=30)
                 except Exception:
                     try:
                         proc.kill()
                     except Exception:
                         pass
-                    try:
-                        proc.wait(timeout=3)
-                    except Exception:
-                        pass
-                add_error("Cancelled")
-                returncode = proc.poll()
-                res = DownloadResult(
-                    succeeded=succeeded,
-                    failed=failed,
-                    files=files,
-                    errors=errors,
-                    returncode=returncode,
-                )
-                self._emit(Event(type="finished", message="Cancelled"))
-                return res
+                    final_returncode = proc.wait()
+                break
 
-            try:
-                returncode = proc.wait(timeout=30)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-                returncode = proc.wait()
         finally:
             with self._lock:
                 self._proc = None
+                self._active_pause_event = None
+                self._active_cancel_event = None
+
+        # sync back succeeded counter
+        succeeded = nonlocal_succeeded[0]
 
         # Resolve markers that pointed at pre-merge component files (or were missing for other reasons).
         for marker in unresolved_markers:
@@ -523,11 +660,18 @@ class DownloaderEngine:
                 add_error(f"Reported file missing: {marker}")
                 self._emit(Event(type="error", message=f"Reported file missing: {marker}"))
 
-        if returncode != 0 and not errors:
-            tail = last_nonempty[-500:] if last_nonempty else f"yt-dlp exited with code {returncode}"
-            add_error(tail)
+        returncode = final_returncode
+        # Final accounting by return code (only if we didn't already fail it)
+        if returncode != 0:
+            if last_error:
+                # last_error already counted via add_error
+                pass
+            else:
+                tail = last_nonempty or f"yt-dlp exited with code {returncode}"
+                add_error(tail)
+                self._emit(Event(type="error", message=tail))
 
-        res = DownloadResult(
+        result = DownloadResult(
             succeeded=succeeded,
             failed=failed,
             files=files,
@@ -535,10 +679,13 @@ class DownloaderEngine:
             returncode=returncode,
         )
 
-        # Emit final finished event; UI decides success from DownloadResult.ok.
-        if res.ok:
-            msg = f"Finished: {succeeded} file(s) downloaded"
+        if result.ok:
+            msg = f"Download finished. {succeeded} file(s) saved."
+        elif cancelled:
+            msg = "Cancelled"
+        elif succeeded > 0 and failed > 0:
+            msg = f"Finished with errors. {succeeded} succeeded, {failed} failed."
         else:
-            msg = f"Finished with errors: {succeeded} succeeded, {failed} failed"
+            msg = errors[-1] if errors else "Download failed."
         self._emit(Event(type="finished", message=msg))
-        return res
+        return result

@@ -1,0 +1,1235 @@
+"""JavaScript API bridge for the StreamGet pywebview UI.
+
+`Api` instances are passed to pywebview as `js_api`; methods named here are
+callable from JS as `window.pywebview.api.<name>(...)`. This module never
+imports webview itself and does no Tk work, so it stays importable and
+testable headlessly. Worker threads mutate the in-memory snapshot under a
+lock; JS polls `get_state()`.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import inspect
+import os
+import subprocess
+import threading
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import deps
+from app_paths import (
+    APP_VERSION,
+    add_history,
+    app_data_dir,
+    clear_history,
+    load_config,
+    load_history,
+    open_path,
+    subprocess_no_window,
+    thumbs_dir,
+    update_config,
+)
+
+try:  # backend contract (lands with the v2.3 backend upgrade)
+    from app_paths import child_env, libs_dir
+except ImportError:  # pragma: no cover - pre-upgrade fallback
+
+    def libs_dir() -> Path:
+        result = app_data_dir() / "libs"
+        result.mkdir(parents=True, exist_ok=True)
+        return result
+
+    def child_env() -> dict[str, str]:
+        return dict(os.environ)
+
+
+from deps import find_ffmpeg, ytdlp_command
+from engine import DownloadRequest, DownloaderEngine, Event
+
+_INFO_TEMPLATE = "%(title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(playlist_count)s"
+_ALLOWED_QUALITIES = {"best", "4320", "2160", "1440", "1080", "720", "480", "360"}
+_ALLOWED_CONTAINERS = {"mp4", "webm", "best"}
+_THUMB_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+
+
+def _fmt_duration(sec) -> str:
+    """Format seconds as H:MM:SS or M:SS. None/invalid -> ""."""
+    if sec is None:
+        return ""
+    try:
+        total = int(float(sec))
+    except Exception:
+        return ""
+    if total < 0:
+        total = 0
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    seconds = total % 60
+    if hours:
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+    return f"{minutes}:{seconds:02d}"
+
+
+def _int_or_none(value) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in {"NA", "NONE", "NULL"}:
+        return None
+    try:
+        return int(float(text))
+    except Exception:
+        return None
+
+
+def _float_or_none(value) -> float | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in {"NA", "NONE", "NULL"}:
+        return None
+    try:
+        return float(text)
+    except Exception:
+        return None
+
+
+def _parse_info_output(text: str | None) -> dict[str, Any] | None:
+    """Parse the first unit-separator template line from yt-dlp --print output."""
+    if not text:
+        return None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or "\x1f" not in line:
+            continue
+        parts = line.split("\x1f")
+        if len(parts) < 5:
+            continue
+        title, uploader, duration_raw, thumbnail, count_raw = [p.strip() for p in parts[:5]]
+        duration = _float_or_none(duration_raw)
+        count = _int_or_none(count_raw)
+        return {
+            "title": title,
+            "uploader": uploader,
+            "duration": duration,
+            "duration_label": _fmt_duration(duration),
+            "thumbnail": thumbnail,
+            "count": count,
+            "playlist_count": count,
+        }
+    return None
+
+
+def _is_playlist_url(url: str) -> bool:
+    return "list=" in (url or "")
+
+
+def _safe_int(value) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except Exception:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            return int(float(text))
+        except Exception:
+            return None
+
+
+def _shorten(text: str, limit: int = 120) -> str:
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _date_label(iso_text: str) -> str:
+    raw = (iso_text or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.strftime("%d %b %Y %H:%M")
+    except Exception:
+        return raw[:16].replace("T", " ")
+
+
+@dataclass
+class _Item:
+    item_id: int
+    url: str
+    quality: str
+    container: str
+    save_dir: Path
+    mode: str = "video"
+    is_playlist: bool = False
+    playlist_start: int | None = None
+    playlist_end: int | None = None
+    open_after: bool = False
+    embed_thumbnail: bool = False
+    embed_subtitles: bool = False
+    title: str | None = None
+    thumb_path: str = ""
+    status: str = "queued"
+    status_text: str = "Queued"
+    percent: float | None = None
+    speed: str = ""
+    eta: str = ""
+    current_file: str = ""
+    files: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    added_at: datetime = field(default_factory=lambda: datetime.now())
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    pause_event: threading.Event = field(default_factory=lambda: _set_pause_event())
+
+
+def _set_pause_event() -> threading.Event:
+    event = threading.Event()
+    event.set()
+    return event
+
+
+class Api:
+    """pywebview js_api object for StreamGet."""
+
+    def __init__(self):
+        self.config = load_config()
+        self.items: list[_Item] = []
+        self._item_by_id: dict[int, _Item] = {}
+        self._next_id = 1
+        self.lock = threading.RLock()
+        self._dep_report = None
+        self._dep_checking = False
+        self._webview2: bool | None = None
+        self._window = None
+        self.install_state: dict[str, Any] = {
+            "running": False,
+            "percent": None,
+            "message": "",
+            "error": None,
+            "done": False,
+        }
+        self._install_cancel = threading.Event()
+        self._log_lines: list[str] = []
+        self._active_id: int | None = None
+        self._active_engine = None
+        self._paused = False
+        self._stop_all = False
+
+    def set_window(self, window) -> None:
+        self._window = window
+
+    # ------------------------------------------------------------------
+    # Logging
+    # ------------------------------------------------------------------
+    def _log(self, message: str) -> None:
+        if not message:
+            return
+        line = str(message).rstrip()
+        with self.lock:
+            self._log_lines.append(line)
+            excess = len(self._log_lines) - 800
+            if excess > 0:
+                del self._log_lines[:excess]
+
+    def get_logs(self, offset: int = 0) -> dict:
+        try:
+            start = int(offset)
+        except Exception:
+            start = 0
+        with self.lock:
+            lines = list(self._log_lines)
+        if start < 0 or start > len(lines):
+            start = 0
+        return {"lines": lines[start:], "total": len(lines)}
+
+    def clear_logs(self):
+        with self.lock:
+            self._log_lines = []
+
+    # ------------------------------------------------------------------
+    # Snapshot for JS polling
+    # ------------------------------------------------------------------
+    def _config_snapshot(self) -> dict[str, Any]:
+        cfg = self.config
+        return {
+            "quality": str(cfg.get("quality", "1080")),
+            "container": str(cfg.get("container", "mp4")),
+            "last_folder": str(cfg.get("last_folder", "")),
+            "theme": str(cfg.get("theme", "system")),
+            "open_after": bool(cfg.get("open_after", False)),
+            "embed_thumbnail": bool(cfg.get("embed_thumbnail", False)),
+            "embed_subtitles": bool(cfg.get("embed_subtitles", False)),
+        }
+
+    @staticmethod
+    def _dep_dict(status) -> dict[str, Any] | None:
+        if status is None:
+            return None
+        return {
+            "name": str(getattr(status, "name", "") or ""),
+            "found": bool(getattr(status, "found", False)),
+            "detail": str(getattr(status, "detail", "") or ""),
+            "path": str(getattr(status, "path", "") or ""),
+            "version": (str(status.version) if getattr(status, "version", None) is not None else None),
+        }
+
+    def _deps_snapshot(self) -> dict[str, Any] | None:
+        report = self._dep_report
+        if report is None:
+            return None
+        ready = getattr(report, "ready", None)
+        return {
+            "python": self._dep_dict(getattr(report, "python", None)),
+            "tkinter": self._dep_dict(getattr(report, "tkinter", None)),
+            "webview": self._dep_dict(getattr(report, "webview", None)),
+            "ffmpeg": self._dep_dict(getattr(report, "ffmpeg", None)),
+            "ytdlp": self._dep_dict(getattr(report, "ytdlp", None)),
+            "ready": bool(ready) if ready is not None else False,
+        }
+
+    @staticmethod
+    def _item_snapshot(item: _Item) -> dict[str, Any]:
+        added_iso = item.added_at.isoformat()
+        return {
+            "id": item.item_id,
+            "url": item.url,
+            "title": item.title or "",
+            "is_playlist": bool(item.is_playlist),
+            "quality": item.quality,
+            "container": item.container,
+            "status": item.status,
+            "status_text": item.status_text,
+            "percent": item.percent,
+            "speed": item.speed,
+            "eta": item.eta,
+            "remaining": item.current_file or "",
+            "files": list(item.files),
+            "errors": list(item.errors),
+            "added_at": added_iso,
+            "thumb_path": item.thumb_path or "",
+            "date_label": _date_label(added_iso),
+            "save_dir": str(item.save_dir),
+        }
+
+    def get_state(self) -> dict:
+        with self.lock:
+            items = [self._item_snapshot(item) for item in self.items]
+            counts = {
+                "active": sum(1 for i in self.items if i.status in {"downloading", "paused"}),
+                "completed": sum(
+                    1 for i in self.items if i.status in {"done", "completed_with_errors"}
+                ),
+                "failed": sum(1 for i in self.items if i.status in {"failed", "cancelled"}),
+                "queued": sum(1 for i in self.items if i.status == "queued"),
+            }
+            snapshot = {
+                "app_version": APP_VERSION,
+                "config": self._config_snapshot(),
+                "deps": self._deps_snapshot(),
+                "deps_checking": bool(self._dep_checking),
+                "items": items,
+                "install": dict(self.install_state),
+                "webview2": self._webview2,
+                "counts": counts,
+            }
+        try:
+            history = load_history()
+        except Exception:
+            history = []
+        clean_history = []
+        for entry in history:
+            if isinstance(entry, dict):
+                copied = dict(entry)
+                copied.setdefault("thumb_path", "")
+                clean_history.append(copied)
+        snapshot["history"] = clean_history
+        return snapshot
+
+    # ------------------------------------------------------------------
+    # Fetch info
+    # ------------------------------------------------------------------
+    def fetch_info(self, url: str) -> dict:
+        empty = {
+            "title": None,
+            "uploader": None,
+            "duration_label": "",
+            "thumbnail": None,
+            "is_playlist": False,
+            "count": None,
+            "error": None,
+        }
+        clean_url = (url or "").strip()
+        if not clean_url:
+            return {**empty, "error": "Enter a video or playlist link first."}
+        cmd = ytdlp_command()
+        if not cmd:
+            return {
+                **empty,
+                "error": "yt-dlp is not installed yet. Open Settings & Paths to install tools.",
+            }
+        args = [*cmd, "--skip-download", "--no-warnings", "--print", _INFO_TEMPLATE, "--", clean_url]
+        try:
+            result = subprocess.run(
+                args,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                **subprocess_no_window(),
+            )
+        except subprocess.TimeoutExpired:
+            message = "Could not fetch info (timed out). Check the link and your connection."
+            self._log(f"Fetch info failed: {message}")
+            return {**empty, "error": message}
+        except Exception as exc:
+            message = f"Could not fetch info: {exc}"
+            self._log(f"Fetch info failed: {message}")
+            return {**empty, "error": message}
+
+        parsed = _parse_info_output(result.stdout or "")
+        if parsed is not None:
+            count = parsed.get("count")
+            return {
+                "title": parsed.get("title") or None,
+                "uploader": parsed.get("uploader") or None,
+                "duration_label": parsed.get("duration_label") or "",
+                "thumbnail": parsed.get("thumbnail") or None,
+                "is_playlist": bool(_is_playlist_url(clean_url) or (count and int(count) > 1)),
+                "count": count,
+                "error": None,
+            }
+
+        error_line = ""
+        for source in ((result.stderr or ""), (result.stdout or "")):
+            for line in source.splitlines():
+                cleaned = line.strip()
+                if "ERROR" in cleaned or "WARNING" in cleaned:
+                    error_line = cleaned
+        message = error_line or "Could not fetch info for that link."
+        self._log(f"Fetch info failed: {message}")
+        return {**empty, "error": message}
+
+    # ------------------------------------------------------------------
+    # Adding downloads + thumbnail meta
+    # ------------------------------------------------------------------
+    def add_download(self, payload: dict) -> dict:
+        if not isinstance(payload, dict):
+            return {"error": "Invalid download request."}
+        url = str(payload.get("url") or "").strip()
+        if not url:
+            return {"error": "Enter a video or playlist link first."}
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return {"error": "Link must start with http:// or https://."}
+
+        mode = str(payload.get("mode") or "").strip().lower()
+        if mode not in {"video", "playlist"}:
+            mode = "playlist" if _is_playlist_url(url) else "video"
+
+        start = _safe_int(payload.get("start"))
+        end = _safe_int(payload.get("end"))
+        if payload.get("start") not in (None, "") and (start is None or start < 1):
+            return {"error": "Playlist start must be a whole number (1 or higher)."}
+        if payload.get("end") not in (None, "") and (end is None or end < 1):
+            return {"error": "Playlist end must be a whole number (1 or higher)."}
+        if start is not None and end is not None and end < start:
+            return {"error": "Stop must be greater than or equal to Start."}
+
+        with self.lock:
+            cfg = dict(self.config)
+        quality = str(payload.get("quality") or cfg.get("quality", "1080")).strip().lower()
+        if quality not in _ALLOWED_QUALITIES:
+            quality = "1080"
+        container = str(payload.get("container") or cfg.get("container", "mp4")).strip().lower()
+        if container not in _ALLOWED_CONTAINERS:
+            container = "mp4"
+        save_raw = str(payload.get("save_dir") or cfg.get("last_folder") or "").strip()
+        save_dir = Path(save_raw) if save_raw else Path.home() / "Videos"
+        try:
+            save_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+
+        info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
+        title = str(info.get("title") or "").strip() or None
+        thumb_url = str(info.get("thumbnail") or "").strip() or None
+        is_playlist = bool(info.get("is_playlist")) or _is_playlist_url(url) or mode == "playlist"
+
+        item = _Item(
+            item_id=0,
+            url=url,
+            quality=quality,
+            container=container,
+            save_dir=save_dir,
+            mode=mode,
+            is_playlist=is_playlist,
+            playlist_start=start if mode == "playlist" else None,
+            playlist_end=end if mode == "playlist" else None,
+            open_after=bool(payload.get("open_after", cfg.get("open_after", False))),
+            embed_thumbnail=bool(payload.get("embed_thumbnail", cfg.get("embed_thumbnail", False))),
+            embed_subtitles=bool(payload.get("embed_subtitles", cfg.get("embed_subtitles", False))),
+            title=title,
+            added_at=datetime.now(),
+        )
+        with self.lock:
+            item.item_id = self._next_id
+            self._next_id += 1
+            self.items.append(item)
+            self._item_by_id[item.item_id] = item
+        self._log(f"Queued: {url}")
+        self._start_meta_fetch(item, thumb_url)
+        return {"ok": True, "id": item.item_id}
+
+    def _start_meta_fetch(self, item: _Item, thumb_url: str | None) -> None:
+        def worker() -> None:
+            found_path = ""
+            found_title = None
+            try:
+                if thumb_url:
+                    found_path = self._download_thumb_url(item.url, thumb_url)
+                if not found_path:
+                    found_path, found_title = self._fetch_thumb_via_ytdlp(item)
+            except Exception:
+                found_path = found_path or ""
+            with self.lock:
+                if found_title and not item.title:
+                    item.title = found_title
+                if found_path:
+                    item.thumb_path = found_path
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            pass
+
+    def _download_thumb_url(self, page_url: str, thumb_url: str) -> str:
+        key = hashlib.sha1(page_url.encode("utf-8")).hexdigest()[:16]
+        suffix = Path(urllib.parse.urlparse(thumb_url).path).suffix.lower()
+        if suffix not in _THUMB_MIME:
+            suffix = ".jpg"
+        if suffix == ".jpeg":
+            suffix = ".jpg"
+        request = urllib.request.Request(
+            thumb_url, headers={"User-Agent": "Mozilla/5.0 (StreamGet/2.2)"}
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            data = response.read()
+        if not data:
+            return ""
+        dest = thumbs_dir() / f"{key}{suffix}"
+        dest.write_bytes(data)
+        return str(dest)
+
+    def _fetch_thumb_via_ytdlp(self, item: _Item) -> tuple[str, str | None]:
+        cmd = ytdlp_command()
+        if not cmd:
+            return "", None
+        key = hashlib.sha1(item.url.encode("utf-8")).hexdigest()[:16]
+        tdir = thumbs_dir()
+        args = [
+            *cmd,
+            "--skip-download",
+            "--no-playlist",
+            "--write-thumbnail",
+            "--no-progress",
+            "-o",
+            str(tdir / f"{key}.%(ext)s"),
+            "--print",
+            "%(title)s",
+            "--",
+            item.url,
+        ]
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            **subprocess_no_window(),
+        )
+        title = None
+        for line in (result.stdout or "").splitlines():
+            cleaned = line.strip()
+            if cleaned and not cleaned.startswith("[") and "ERROR" not in cleaned:
+                title = cleaned
+                break
+        candidates = sorted(p for p in tdir.glob(key + ".*") if p.is_file())
+        pngs = [p for p in candidates if p.suffix.lower() == ".png"]
+        chosen = pngs[0] if pngs else (candidates[0] if candidates else None)
+        return (str(chosen) if chosen else ""), title
+
+    # ------------------------------------------------------------------
+    # Queue runner (sequential, one engine at a time)
+    # ------------------------------------------------------------------
+    def start_downloads(self):
+        with self.lock:
+            self._stop_all = False
+            if self._active_id is None:
+                self._start_next_locked()
+        return {"ok": True}
+
+    def _make_request(self, item: _Item):
+        cmd = ytdlp_command()
+        if not cmd:
+            return None
+        base_kwargs = dict(
+            url=item.url,
+            save_dir=item.save_dir,
+            quality=item.quality,
+            container=item.container,
+            playlist_start=item.playlist_start,
+            playlist_end=item.playlist_end,
+            ytdlp_cmd=cmd,
+            ffmpeg_path=find_ffmpeg(),
+        )
+        try:
+            return DownloadRequest(
+                embed_thumbnail=item.embed_thumbnail,
+                embed_subtitles=item.embed_subtitles,
+                no_playlist=(item.mode != "playlist"),
+                **base_kwargs,
+            )
+        except TypeError:
+            return DownloadRequest(**base_kwargs)
+
+    @staticmethod
+    def _call_download(engine, req, cancel_event, pause_event):
+        try:
+            params = inspect.signature(engine.download).parameters
+        except Exception:
+            params = {}
+        if "pause_event" in params:
+            return engine.download(req, cancel_event, pause_event)
+        return engine.download(req, cancel_event)
+
+    def _start_next_locked(self) -> None:
+        if self._active_id is not None:
+            return
+        next_item = None
+        for candidate in self.items:
+            if candidate.status == "queued":
+                next_item = candidate
+                break
+        if next_item is None:
+            self._active_engine = None
+            return
+
+        item = next_item
+        item.cancel_event = threading.Event()
+        item.pause_event = _set_pause_event()
+        item.status = "downloading"
+        item.status_text = "Starting…"
+        item.files = []
+        item.errors = []
+        item.percent = None
+        item.speed = ""
+        item.eta = ""
+        item.current_file = ""
+        self._active_id = item.item_id
+        self._paused = False
+
+        req = self._make_request(item)
+        if req is None:
+            self._log("yt-dlp was not found. Open Settings & Paths to install tools.")
+            item.status = "failed"
+            item.status_text = "yt-dlp not found. Run setup in Settings & Paths."
+            item.errors = ["yt-dlp not found — run setup"]
+            self._active_id = None
+            self._active_engine = None
+            if not self._stop_all:
+                self._start_next_locked()
+            return
+
+        item_id = item.item_id
+
+        def on_event(event: Event) -> None:
+            self._handle_engine_event(item_id, event)
+
+        engine = DownloaderEngine(on_event)
+        self._active_engine = engine
+        cancel_event = item.cancel_event
+        pause_event = item.pause_event
+
+        def worker() -> None:
+            try:
+                result = self._call_download(engine, req, cancel_event, pause_event)
+            except Exception as exc:
+                self._fail_item(item_id, str(exc))
+                return
+            self._finish_item(item_id, result)
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as exc:
+            self._fail_item(item_id, str(exc))
+
+    def _progress_text(self, item: _Item, paused: bool | None = None) -> str:
+        if paused is None:
+            paused = item.status == "paused"
+        parts: list[str] = []
+        if item.percent is not None:
+            try:
+                parts.append(f"{item.percent:.0f}%")
+            except Exception:
+                pass
+        if item.speed:
+            parts.append(item.speed)
+        parts.append(f"remaining {item.eta or '—'}")
+        text = " · ".join(parts)
+        return f"Paused · {text}" if paused else text
+
+    def _handle_engine_event(self, item_id: int, event: Event) -> None:
+        with self.lock:
+            item = self._item_by_id.get(item_id)
+            if item is None:
+                return
+            if event.type == "progress":
+                item.speed = event.speed or ""
+                item.eta = event.eta or ""
+                if event.percent is not None:
+                    try:
+                        item.percent = max(0.0, min(100.0, float(event.percent)))
+                    except Exception:
+                        item.percent = 0.0
+                if event.filename:
+                    item.current_file = event.filename
+                item.status = (
+                    "paused" if self._paused and self._active_id == item_id else "downloading"
+                )
+                if item.percent is not None or item.speed or item.eta:
+                    item.status_text = self._progress_text(item, paused=item.status == "paused")
+                else:
+                    item.status_text = "Paused" if item.status == "paused" else "Downloading…"
+            elif event.type == "log":
+                if event.message:
+                    self._log(event.message)
+            elif event.type == "error":
+                message = event.message or "Download error"
+                item.errors.append(message)
+                self._log(message)
+            elif event.type == "file_finished":
+                if event.filepath:
+                    item.files.append(event.filepath)
+                    name = event.filename or Path(event.filepath).name
+                    item.current_file = name
+                    item.status_text = name
+                    self._log(f"File finished: {name}")
+            elif event.type == "finished":
+                if event.message:
+                    self._log(event.message)
+
+    def _fail_item(self, item_id: int, error: str) -> None:
+        with self.lock:
+            item = self._item_by_id.get(item_id)
+            if item is None:
+                return
+            item.errors.append(error)
+            item.status = "failed"
+            item.status_text = _shorten(error, 120)
+            self._log(f"Download failed: {error}")
+            if self._active_id == item_id:
+                self._active_id = None
+                self._active_engine = None
+                self._paused = False
+                if not self._stop_all:
+                    self._start_next_locked()
+
+    def _finish_item(self, item_id: int, result: Any) -> None:
+        with self.lock:
+            item = self._item_by_id.get(item_id)
+            if item is None:
+                if self._active_id == item_id:
+                    self._active_id = None
+                    self._active_engine = None
+                    self._paused = False
+                return
+
+            try:
+                result_files = list(getattr(result, "files", []) or [])
+            except Exception:
+                result_files = []
+            try:
+                result_errors = list(getattr(result, "errors", []) or [])
+            except Exception:
+                result_errors = []
+
+            # Result files are authoritative (resolved actual paths).
+            item.files = result_files
+            for err in result_errors:
+                if err and err not in item.errors:
+                    item.errors.append(err)
+
+            cancelled = any("cancelled" in str(e).lower() for e in item.errors) or (
+                getattr(result, "returncode", None) is None
+                and not getattr(result, "ok", False)
+                and item.cancel_event.is_set()
+            )
+            ok = bool(getattr(result, "ok", False))
+            succeeded = int(getattr(result, "succeeded", 0) or 0)
+
+            if cancelled and not ok:
+                item.status = "cancelled"
+                first_err = item.errors[0] if item.errors else "Cancelled"
+                item.status_text = _shorten(first_err, 120) or "Cancelled"
+            elif ok:
+                item.status = "done"
+                if succeeded == 1 and item.files:
+                    item.status_text = Path(item.files[0]).name
+                    item.current_file = item.status_text
+                else:
+                    item.status_text = f"Done — {succeeded} file(s) downloaded"
+                self._record_history_locked(item, status="completed")
+                if item.open_after and succeeded == 1 and item.files:
+                    try:
+                        open_path(item.files[0])
+                    except Exception as exc:
+                        self._log(f"Could not open downloaded file: {exc}")
+            elif succeeded > 0 and not ok:
+                item.status = "completed_with_errors"
+                first_err = item.errors[0] if item.errors else "Some items failed"
+                item.status_text = f"Completed with errors — {_shorten(first_err, 70)}"
+                self._record_history_locked(item, status="completed_with_errors")
+            else:
+                item.status = "failed"
+                first_err = item.errors[0] if item.errors else "Download failed"
+                item.status_text = _shorten(first_err, 120)
+
+            if item.status in {"done", "completed_with_errors"}:
+                item.percent = 100.0
+
+            was_active = self._active_id == item_id
+            if was_active:
+                self._active_id = None
+                self._active_engine = None
+                self._paused = False
+                if not self._stop_all:
+                    self._start_next_locked()
+
+    def _record_history_locked(self, item: _Item, *, status: str) -> None:
+        for path_str in item.files:
+            try:
+                path = Path(path_str)
+                size_bytes = path.stat().st_size if path.exists() else 0
+            except Exception:
+                size_bytes = 0
+            entry = {
+                "url": item.url,
+                "title": item.title or Path(path_str).stem,
+                "filepath": str(path_str),
+                "quality": item.quality,
+                "status": status,
+                "size_bytes": size_bytes,
+                "downloaded_at": datetime.now(timezone.utc).isoformat(),
+                "thumb_path": item.thumb_path or "",
+                "is_playlist": bool(item.is_playlist),
+            }
+            try:
+                add_history(entry)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Per-item controls
+    # ------------------------------------------------------------------
+    def pause_item(self, item_id: int) -> bool:
+        with self.lock:
+            if self._active_id != item_id:
+                return False
+            item = self._item_by_id.get(item_id)
+            engine = self._active_engine
+            if item is None or engine is None:
+                return False
+            if self._paused:
+                return True
+            try:
+                ok = bool(engine.pause())
+            except Exception:
+                ok = False
+            if ok:
+                self._paused = True
+                item.pause_event.clear()
+                item.status = "paused"
+                item.status_text = (
+                    self._progress_text(item, paused=True)
+                    if (item.percent is not None or item.speed or item.eta)
+                    else "Paused"
+                )
+                self._log("Download paused.")
+            else:
+                self._log("Pause is not supported on this system for this download.")
+            return ok
+
+    def resume_item(self, item_id: int) -> bool:
+        with self.lock:
+            if self._active_id != item_id:
+                return False
+            item = self._item_by_id.get(item_id)
+            engine = self._active_engine
+            if item is None or engine is None:
+                return False
+            if not self._paused:
+                return True
+            try:
+                ok = bool(engine.resume())
+            except Exception:
+                ok = False
+            if ok:
+                self._paused = False
+                item.pause_event.set()
+                item.status = "downloading"
+                item.status_text = (
+                    self._progress_text(item, paused=False)
+                    if (item.percent is not None or item.speed or item.eta)
+                    else "Downloading…"
+                )
+                self._log("Download resumed.")
+            return ok
+
+    def cancel_item(self, item_id: int) -> bool:
+        with self.lock:
+            if self._active_id != item_id:
+                return False
+            item = self._item_by_id.get(item_id)
+            if item is None:
+                return False
+            item.cancel_event.set()
+            if self._paused and self._active_engine is not None:
+                try:
+                    self._active_engine.resume()
+                except Exception:
+                    pass
+                item.pause_event.set()
+                self._paused = False
+            self._log(f"Cancel requested: {item.url}")
+            return True
+
+    def remove_item(self, item_id: int) -> bool:
+        with self.lock:
+            if self._active_id == item_id:
+                return False
+            item = self._item_by_id.pop(item_id, None)
+            if item is None:
+                return False
+            self.items = [i for i in self.items if i.item_id != item_id]
+            return True
+
+    def retry_item(self, item_id: int) -> bool:
+        with self.lock:
+            item = self._item_by_id.get(item_id)
+            if item is None or self._active_id == item_id:
+                return False
+            if item.status not in {"failed", "cancelled"}:
+                return False
+            item.status = "queued"
+            item.status_text = "Queued"
+            item.files = []
+            item.errors = []
+            item.percent = None
+            item.speed = ""
+            item.eta = ""
+            item.current_file = ""
+            item.cancel_event = threading.Event()
+            item.pause_event = _set_pause_event()
+            self._stop_all = False
+            if self._active_id is None:
+                self._start_next_locked()
+            return True
+
+    def pause_all(self) -> bool:
+        with self.lock:
+            if self._active_id is None:
+                return False
+            return self.pause_item(self._active_id)
+
+    def cancel_all(self) -> bool:
+        with self.lock:
+            self._stop_all = True
+            if self._active_id is None:
+                self._log("Stop requested. No active download.")
+                return False
+            return self.cancel_item(self._active_id)
+
+    # ------------------------------------------------------------------
+    # Files, folders, thumbnails, history
+    # ------------------------------------------------------------------
+    def browse_folder(self) -> str | None:
+        window = self._window
+        if window is None:
+            return None
+        try:
+            import webview
+
+            result = window.create_file_dialog(webview.FOLDER_DIALOG)
+        except Exception as exc:
+            self._log(f"Could not open folder picker: {exc}")
+            return None
+        if not result:
+            return None
+        try:
+            path = str(result[0])
+        except Exception:
+            return None
+        with self.lock:
+            try:
+                self.config = update_config(last_folder=path)
+            except Exception:
+                pass
+        self._log(f"Save folder set to: {path}")
+        return path
+
+    def open_any(self, path: str) -> dict:
+        if not path:
+            return {"error": "No path given."}
+        target = Path(str(path)).expanduser()
+        if not target.exists():
+            return {"error": f"File not found: {path}"}
+        try:
+            open_path(target)
+        except Exception as exc:
+            return {"error": str(exc)}
+        return {"ok": True}
+
+    def open_path_api(self, path: str) -> dict:
+        return self.open_any(path)
+
+    def get_thumb(self, path: str) -> str | None:
+        if not path:
+            return None
+        try:
+            resolved = Path(str(path)).expanduser().resolve()
+            base = thumbs_dir().resolve()
+            resolved.relative_to(base)
+        except Exception:
+            return None
+        mime = _THUMB_MIME.get(resolved.suffix.lower())
+        if mime is None:
+            return None
+        try:
+            if not resolved.is_file():
+                return None
+            data = resolved.read_bytes()
+        except Exception:
+            return None
+        encoded = base64.b64encode(data).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+
+    def clear_history_api(self):
+        try:
+            clear_history()
+        except Exception:
+            pass
+        self._log("History cleared.")
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Settings / theme
+    # ------------------------------------------------------------------
+    def set_theme(self, theme: str):
+        clean = str(theme or "").strip().lower()
+        if clean not in {"light", "dark"}:
+            with self.lock:
+                return str(self.config.get("theme", "system"))
+        with self.lock:
+            try:
+                self.config = update_config(theme=clean)
+            except Exception:
+                self.config = {**self.config, "theme": clean}
+        return clean
+
+    def save_settings(self, payload: dict):
+        if not isinstance(payload, dict):
+            return {"error": "Invalid settings."}
+        updates: dict[str, Any] = {}
+        if "quality" in payload:
+            quality = str(payload.get("quality") or "").strip().lower()
+            if quality in _ALLOWED_QUALITIES:
+                updates["quality"] = quality
+        if "container" in payload:
+            container = str(payload.get("container") or "").strip().lower()
+            if container in _ALLOWED_CONTAINERS:
+                updates["container"] = container
+        if "last_folder" in payload:
+            folder = str(payload.get("last_folder") or "").strip()
+            if folder:
+                updates["last_folder"] = folder
+        for key in ("open_after", "embed_thumbnail", "embed_subtitles"):
+            if key in payload:
+                updates[key] = bool(payload.get(key))
+        if "theme" in payload:
+            theme_value = str(payload.get("theme") or "").strip().lower()
+            if theme_value in {"light", "dark"}:
+                updates["theme"] = theme_value
+        with self.lock:
+            if updates:
+                try:
+                    self.config = update_config(**updates)
+                except Exception:
+                    self.config = {**self.config, **updates}
+            config_out = self._config_snapshot()
+        return {"ok": True, "config": config_out}
+
+    # ------------------------------------------------------------------
+    # Dependency check + tool installation
+    # ------------------------------------------------------------------
+    def start_dep_check(self) -> None:
+        with self.lock:
+            if self._dep_checking:
+                return
+            self._dep_checking = True
+
+        def worker() -> None:
+            report = None
+            error_text = ""
+            try:
+                report = deps.check_dependencies()
+            except Exception as exc:
+                error_text = str(exc)
+            webview2_value = None
+            try:
+                checker = getattr(deps, "check_webview2", None)
+                if callable(checker):
+                    webview2_value = checker()
+            except Exception:
+                webview2_value = None
+            with self.lock:
+                if report is not None:
+                    self._dep_report = report
+                self._webview2 = webview2_value
+                self._dep_checking = False
+            if error_text:
+                self._log(f"Dependency check failed: {error_text}")
+            elif report is not None:
+                if getattr(report, "ready", False):
+                    self._log("Dependency check: python, yt-dlp, ffmpeg and webview are available.")
+                else:
+                    self._log("Dependency check: some tools are missing. Open Settings & Paths.")
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            with self.lock:
+                self._dep_checking = False
+
+    def start_install(self) -> None:
+        with self.lock:
+            if self.install_state.get("running"):
+                return
+            self._install_cancel.clear()
+            self.install_state = {
+                "running": True,
+                "percent": None,
+                "message": "Installing tools…",
+                "error": None,
+                "done": False,
+            }
+            report = self._dep_report
+        cancel_event = self._install_cancel
+
+        def cb(percent, msg) -> None:
+            with self.lock:
+                if percent is not None:
+                    try:
+                        self.install_state["percent"] = max(0, min(100, int(percent)))
+                    except Exception:
+                        pass
+                if msg:
+                    self.install_state["message"] = str(msg)
+            if msg:
+                self._log(str(msg))
+
+        def worker() -> None:
+            error_text: str | None = None
+            try:
+                current_report = report
+                if current_report is None:
+                    current_report = deps.check_dependencies()
+                    with self.lock:
+                        self._dep_report = current_report
+
+                if os.name == "nt":
+                    checker = getattr(deps, "check_webview2", None)
+                    if callable(checker) and checker() is False:
+                        installer = getattr(deps, "install_webview2_runtime", None)
+                        if not callable(installer):
+                            raise RuntimeError("WebView2 installer is not available.")
+                        cb(None, "Installing Microsoft Edge WebView2 Runtime…")
+                        installer(cb, cancel_event.is_set)
+
+                missing = any(
+                    not getattr(getattr(current_report, field_name, None), "found", False)
+                    for field_name in ("ytdlp", "ffmpeg")
+                )
+                unverified: list[str] = []
+                for field_name, fn_name in (("ytdlp", "install_ytdlp"), ("ffmpeg", "install_ffmpeg")):
+                    status = getattr(current_report, field_name, None)
+                    if status is not None and getattr(status, "found", False):
+                        version = getattr(status, "version", None)
+                        if version is None or str(version).strip() == "":
+                            unverified.append(fn_name)
+
+                if missing:
+                    deps.install_missing(current_report, cb, cancel_event.is_set)
+                for fn_name in unverified:
+                    if cancel_event.is_set():
+                        raise RuntimeError("Download cancelled.")
+                    getattr(deps, fn_name)(cb, cancel_event.is_set)
+
+                if cancel_event.is_set():
+                    raise RuntimeError("Download cancelled.")
+
+                with self.lock:
+                    self.install_state = {
+                        "running": False,
+                        "percent": 100,
+                        "message": "All tools ready.",
+                        "error": None,
+                        "done": True,
+                    }
+                self._log("All tools ready.")
+            except Exception as exc:
+                error_text = str(exc) or "Install failed."
+                with self.lock:
+                    self.install_state = {
+                        "running": False,
+                        "percent": self.install_state.get("percent"),
+                        "message": error_text,
+                        "error": error_text,
+                        "done": False,
+                    }
+                self._log(error_text)
+            finally:
+                with self.lock:
+                    if self.install_state.get("running"):
+                        self.install_state["running"] = False
+            self.start_dep_check()
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as exc:
+            with self.lock:
+                self.install_state = {
+                    "running": False,
+                    "percent": None,
+                    "message": str(exc),
+                    "error": str(exc),
+                    "done": False,
+                }
+
+    def cancel_install(self) -> None:
+        self._install_cancel.set()
+        self._log("Cancelling install…")
