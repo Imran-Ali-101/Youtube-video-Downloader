@@ -1,2 +1,5 @@
-yt-dlp
+# StreamGet v2.1 needs no pip packages at runtime (stdlib only).
+# yt-dlp + ffmpeg are downloaded portably on first run (see README).
+# Development/build only — NOT bundled into release packages:
 pyinstaller
+yt-dlp
