@@ -40,9 +40,10 @@ jobs:
       - name: Self-test frozen EXE imports
         shell: pwsh
         run: |
-          .\dist\StreamGet.exe --self-test
-          if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
-          Get-Content selftest-result.json
+          $p = Start-Process -FilePath .\dist\StreamGet.exe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
+          $result = Get-Content selftest-result.json -Raw | ConvertFrom-Json
+          if ($p.ExitCode -ne 0 -or -not $result.ok) { throw "self-test failed (exit=$($p.ExitCode))" }
+          $result | ConvertTo-Json
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
@@ -93,8 +94,8 @@ jobs:
       # python3 itself must exist for the launcher and the sanity check.
       - name: Sanity check (compile and imports)
         run: |
-          python3 -m py_compile downloader.py web_api.py engine.py deps.py app_paths.py
-          python3 -c "import deps, engine, app_paths, web_api, downloader; print('imports ok')"
+          python3 -m py_compile downloader.py web_api.py engine.py deps.py app_paths.py runtime_imports.py
+          python3 -c "import deps, engine, app_paths, web_api, runtime_imports, downloader; print('imports ok')"
 
       - name: Assemble deb package tree
         run: |
@@ -105,7 +106,7 @@ jobs:
           mkdir -p deb_pkg/DEBIAN
           chmod 755 deb_pkg/DEBIAN
 
-          cp downloader.py web_api.py app_paths.py deps.py engine.py deb_pkg/usr/share/streamget/
+          cp downloader.py web_api.py app_paths.py deps.py engine.py runtime_imports.py deb_pkg/usr/share/streamget/
           mkdir -p deb_pkg/usr/share/streamget/webui
           cp webui/index.html webui/styles.css webui/app.js deb_pkg/usr/share/streamget/webui/
 
