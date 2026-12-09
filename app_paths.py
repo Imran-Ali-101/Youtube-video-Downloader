@@ -150,6 +150,39 @@ def subprocess_no_window() -> dict:
     return {}
 
 
+def ensure_desktop_shortcut() -> None:
+    """Create a Desktop shortcut for the frozen Windows EXE. Silent and idempotent."""
+    try:
+        if not sys.platform.startswith("win") or not getattr(sys, "frozen", False):
+            return
+        exe = Path(sys.executable)
+        if exe.name.lower() in {"python.exe", "pythonw.exe"} or not exe.exists():
+            return
+        script = (
+            "$d=[Environment]::GetFolderPath('Desktop'); if(-not $d){exit 0}\n"
+            "$p=Join-Path $d 'StreamGet.lnk'; if(Test-Path $p){exit 0}\n"
+            "$w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut($p)\n"
+            "$s.TargetPath=$env:STREAMGET_EXE; $s.WorkingDirectory=Split-Path $env:STREAMGET_EXE\n"
+            "$s.IconLocation=$env:STREAMGET_EXE; $s.Description='StreamGet video downloader'; $s.Save()"
+        )
+        subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ],
+            env={**os.environ, "STREAMGET_EXE": str(exe)},
+            timeout=30,
+            **subprocess_no_window(),
+        )
+    except Exception:
+        pass
+
+
 def thumbs_dir() -> Path:
     result = app_data_dir() / "thumbs"
     result.mkdir(parents=True, exist_ok=True)

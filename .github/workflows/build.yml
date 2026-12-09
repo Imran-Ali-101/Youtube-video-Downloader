@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   # Windows: one direct portable StreamGet.exe that runs when double-clicked.
-  # Thin package (v2.2): no installer is created and no shortcuts are made.
+  # Thin package (v2.2): no installer is created; the EXE creates a
+  # StreamGet shortcut on the Desktop on first launch.
   # yt-dlp, ffmpeg, and the pywebview interface libraries are intentionally
   # NOT installed or bundled here; first launch downloads them portably into
   # the per-user app-data folder, so only PyInstaller is needed for the EXE.
@@ -63,18 +64,19 @@ jobs:
             ## StreamGet v2.2
 
             ### Windows
-            - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer and no shortcut is created.
+            - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer. On first launch it creates a StreamGet shortcut on the Desktop (which can be deleted; no administrator rights are needed).
 
             ### Linux
-            - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu.
+            - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu, and the .deb also creates a Desktop shortcut for the installing user at install time.
 
             ### First run
             Neither package bundles yt-dlp, ffmpeg, or the pywebview interface libraries. On first launch StreamGet installs any missing pieces into your user folder (yt-dlp/ffmpeg about 60 MB; Microsoft Edge WebView2 is preinstalled on most Windows 10/11 systems and is installed only if missing). No administrator rights are needed for those downloads.
 
   # Linux: a .deb that ships the Python source scripts directly (no
   # freezing step on Linux) plus a launcher, a desktop entry, and an icon. The desktop
-  # entry puts StreamGet in the app menu only; nothing is written to any
-  # Desktop folder. Like the EXE, this is a thin package: the control file
+  # entry puts StreamGet in the app menu; the postinst also copies it to the
+  # installing user's Desktop folder as a shortcut. Like the EXE, this is a
+  # thin package: the control file
   # depends on python3 plus PyGObject/WebKitGTK (with version alternatives),
   # and yt-dlp/ffmpeg plus the pywebview libraries are fetched on first run
   # (or found on PATH).
@@ -157,6 +159,29 @@ jobs:
           if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database -q /usr/share/applications || true
           fi
+          # Best-effort: also put a shortcut on the installing user's Desktop.
+          # SUDO_USER is the user who ran sudo, if any; never fail the install.
+          if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+            user_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+            if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+              desktop_dir="$user_home/Desktop"
+              if [ -f "$user_home/.config/user-dirs.dirs" ]; then
+                xdg_desktop_dir=$(grep '^XDG_DESKTOP_DIR=' "$user_home/.config/user-dirs.dirs" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+                xdg_desktop_dir=$(printf '%s' "$xdg_desktop_dir" | sed -e 's/^"//' -e 's/"$//' || true)
+                if [ -n "$xdg_desktop_dir" ]; then
+                  desktop_dir=$(printf '%s' "$xdg_desktop_dir" | sed "s|\$HOME|$user_home|g" || true)
+                fi
+              fi
+              if [ -n "$desktop_dir" ] && [ -d "$desktop_dir" ]; then
+                cp /usr/share/applications/streamget.desktop "$desktop_dir/streamget.desktop" || true
+                if [ -f "$desktop_dir/streamget.desktop" ]; then
+                  chown "$SUDO_USER":"$SUDO_USER" "$desktop_dir/streamget.desktop" || true
+                  chmod +x "$desktop_dir/streamget.desktop" || true
+                  sudo -u "$SUDO_USER" gio set "$desktop_dir/streamget.desktop" metadata::trusted true 2>/dev/null || true
+                fi
+              fi
+            fi
+          fi
           exit 0
           EOF
           chmod 755 deb_pkg/DEBIAN/postinst
@@ -169,6 +194,24 @@ jobs:
           fi
           if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database -q /usr/share/applications || true
+          fi
+          # Best-effort: remove the Desktop shortcut copied at install time
+          # for the installing user (SUDO_USER). Touch nothing else there.
+          if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+            user_home=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+            if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+              desktop_dir="$user_home/Desktop"
+              if [ -f "$user_home/.config/user-dirs.dirs" ]; then
+                xdg_desktop_dir=$(grep '^XDG_DESKTOP_DIR=' "$user_home/.config/user-dirs.dirs" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)
+                xdg_desktop_dir=$(printf '%s' "$xdg_desktop_dir" | sed -e 's/^"//' -e 's/"$//' || true)
+                if [ -n "$xdg_desktop_dir" ]; then
+                  desktop_dir=$(printf '%s' "$xdg_desktop_dir" | sed "s|\$HOME|$user_home|g" || true)
+                fi
+              fi
+              if [ -n "$desktop_dir" ] && [ -d "$desktop_dir" ]; then
+                rm -f "$desktop_dir/streamget.desktop" || true
+              fi
+            fi
           fi
           exit 0
           EOF
@@ -200,10 +243,10 @@ jobs:
             ## StreamGet v2.2
 
             ### Windows
-            - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer and no shortcut is created.
+            - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer. On first launch it creates a StreamGet shortcut on the Desktop (which can be deleted; no administrator rights are needed).
 
             ### Linux
-            - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu.
+            - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu, and the .deb also creates a Desktop shortcut for the installing user at install time.
 
             ### First run
             Neither package bundles yt-dlp, ffmpeg, or the pywebview interface libraries. On first launch StreamGet installs any missing pieces into your user folder (yt-dlp/ffmpeg about 60 MB; Microsoft Edge WebView2 is preinstalled on most Windows 10/11 systems and is installed only if missing). No administrator rights are needed for those downloads.

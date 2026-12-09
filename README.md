@@ -18,14 +18,14 @@ The release packages are thin: they do not bundle yt-dlp, ffmpeg, or the pywebvi
 
 Get the latest build from [GitHub Releases](https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/latest):
 
-- **Windows:** `StreamGet.exe` is a direct portable executable. Double-click it to run — there is no installer and no shortcut is created. The file is unsigned, so Windows SmartScreen may show a warning on first launch.
+- **Windows:** `StreamGet.exe` is a direct portable executable. Double-click it to run — there is no installer. On first launch it creates a StreamGet shortcut on the Desktop (which can be deleted; no administrator rights are needed). The file is unsigned, so Windows SmartScreen may show a warning on first launch.
 - **Linux:** `StreamGet_Linux.deb`. Install it with:
 
   ```sh
   sudo apt install ./StreamGet_Linux.deb
   ```
 
-  StreamGet then appears in your app menu.
+  StreamGet then appears in your app menu, and the `.deb` also creates a Desktop shortcut for the installing user.
 
 ## First run
 

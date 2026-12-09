@@ -17,7 +17,7 @@ from pathlib import Path
 
 import runtime_imports  # noqa: F401  (force-bundle stdlib for runtime-loaded pywebview stack)
 import deps
-from app_paths import APP_VERSION, load_config
+from app_paths import APP_VERSION, ensure_desktop_shortcut, load_config
 
 try:  # backend contract (lands with the v2.3 backend upgrade)
     from app_paths import libs_dir
@@ -341,6 +341,10 @@ def _run_self_test(result_path: Path | None = None) -> int:
 def main() -> None:
     if "--self-test" in sys.argv:
         sys.exit(_run_self_test())
+    try:
+        ensure_desktop_shortcut()
+    except Exception:
+        pass
     code = launch()
     if code:
         sys.exit(code)

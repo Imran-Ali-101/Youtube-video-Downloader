@@ -138,6 +138,9 @@ MODULES: list[str] = [
     "weakref",
     "webbrowser",
     "wsgiref",
+    "wsgiref.handlers",
+    "wsgiref.headers",
+    "wsgiref.simple_server",
     "wsgiref.util",
     "xml",
     "xml.etree",
@@ -270,6 +273,9 @@ import warnings  # noqa: F401
 import weakref  # noqa: F401
 import webbrowser  # noqa: F401
 import wsgiref  # noqa: F401
+import wsgiref.handlers  # noqa: F401
+import wsgiref.headers  # noqa: F401
+import wsgiref.simple_server  # noqa: F401
 import wsgiref.util  # noqa: F401
 import xml  # noqa: F401
 import xml.etree  # noqa: F401
