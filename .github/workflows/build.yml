@@ -35,7 +35,14 @@ jobs:
         run: pip install pyinstaller
 
       - name: Build portable EXE with PyInstaller
-        run: pyinstaller --onefile --windowed --name StreamGet --icon logo.ico --add-data "logo.ico;." --add-data "logo.png;." --add-data "webui;." --exclude-module yt_dlp downloader.py
+        run: pyinstaller --onefile --windowed --name StreamGet --icon logo.ico --add-data "logo.ico;." --add-data "logo.png;." --add-data "webui;." --exclude-module yt_dlp --hidden-import uuid downloader.py
+
+      - name: Self-test frozen EXE imports
+        shell: pwsh
+        run: |
+          .\dist\StreamGet.exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
+          Get-Content selftest-result.json
 
       - name: Upload EXE artifact
         uses: actions/upload-artifact@v4

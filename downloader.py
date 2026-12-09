@@ -15,6 +15,7 @@ import sys
 import threading
 from pathlib import Path
 
+import runtime_imports  # noqa: F401  (force-bundle stdlib for runtime-loaded pywebview stack)
 import deps
 from app_paths import APP_VERSION, load_config
 
@@ -292,7 +293,54 @@ def launch() -> int:
     return 0
 
 
+def _run_self_test(result_path: Path | None = None) -> int:
+    """Probe stdlib modules the frozen app must ship for runtime-loaded libs.
+
+    Writes JSON to *result_path* (default: ./selftest-result.json). Returns 0 on
+    success, 1 if any module failed to import. Does NOT require a display/Tk/webview.
+    """
+    import importlib
+    import json as _json
+
+    failed: list[str] = []
+    for name in runtime_imports.MODULES:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:
+            failed.append(f"{name}: {exc}")
+
+    # Informational only: webview may be unavailable in a thin/frozen build without
+    # the managed libs folder present; that is not a self-test failure.
+    webview_present = False
+    try:
+        _ensure_libs_on_path()
+        importlib.import_module("webview")
+        webview_present = True
+    except Exception:
+        webview_present = False
+
+    payload = {
+        "ok": not failed,
+        "failed": failed,
+        "webview_present": webview_present,
+        "modules_checked": len(runtime_imports.MODULES),
+    }
+    out = result_path or (Path.cwd() / "selftest-result.json")
+    try:
+        out.write_text(_json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    # Also print a short summary for CI logs.
+    status = "OK" if not failed else "FAILED"
+    print(f"SELFTEST {status}: {len(runtime_imports.MODULES)} modules checked, {len(failed)} failed, webview_present={webview_present}")
+    for item in failed:
+        print(f"  - {item}")
+    return 0 if not failed else 1
+
+
 def main() -> None:
+    if "--self-test" in sys.argv:
+        sys.exit(_run_self_test())
     code = launch()
     if code:
         sys.exit(code)
