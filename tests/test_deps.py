@@ -31,6 +31,7 @@ from deps import (
     DependencyReport,
     DepStatus,
     _extract_binaries,
+    _run_version,
     check_dependencies,
     find_ffmpeg,
     install_ffmpeg,
@@ -344,3 +345,22 @@ def test_install_missing_installs_only_missing(tmp_path: Path) -> None:
         with patch("deps.install_ffmpeg", side_effect=lambda *a, **k: calls.append("ffmpeg")):
             install_missing(report)
     assert calls == ["ffmpeg"]
+
+
+def test__run_version_passes_no_window_kwargs() -> None:
+    captured: dict = {}
+
+    class R:
+        returncode = 0
+        stdout = "v1\n"
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured.update(kwargs)
+        return R()
+
+    with patch("deps.subprocess_no_window", return_value={"creationflags": 134217728}):
+        with patch("deps.subprocess.run", side_effect=fake_run):
+            out = _run_version(["x"])
+    assert out == "v1"
+    assert captured["creationflags"] == 134217728

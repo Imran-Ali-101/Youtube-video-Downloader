@@ -1,13 +1,16 @@
-"""Main application view for StreamGet v2.1.
+"""Main application view for StreamGet v2.2.
 
-This module defines MainView, the primary download UI. It is import-safe and
-performs no Tk work at import time.
+Sidebar layout: Download / History / Setup pages in a content column, with
+the log viewer as a popup. This module defines MainView, the primary
+download UI. It is import-safe and performs no Tk work at import time.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import queue
+import subprocess
 import threading
 import webbrowser
 from dataclasses import dataclass, field
@@ -21,21 +24,37 @@ from tkinter import filedialog, ttk
 from app_paths import (
     APP_VERSION,
     add_history,
+    app_data_dir,
     clear_history,
     load_history,
     open_path,
     update_config,
 )
+
+try:
+    from app_paths import subprocess_no_window, thumbs_dir
+except ImportError:  # backend contract; harmless fallback until it lands
+
+    def subprocess_no_window() -> dict[str, Any]:
+        return {}
+
+    def thumbs_dir() -> Path:
+        result = app_data_dir() / "thumbs"
+        result.mkdir(parents=True, exist_ok=True)
+        return result
+
+
 from deps import check_dependencies, find_ffmpeg, ytdlp_command
 from engine import DownloadRequest, DownloaderEngine, Event
+from onboarding import OnboardingView
 from theme import (
     FONT_BODY,
     FONT_BODY_BOLD,
+    FONT_FAMILY,
     FONT_HEADING,
     FONT_MONO,
     FONT_SMALL,
     FONT_SMALL_BOLD,
-    FONT_TITLE,
     danger_button,
     primary_button,
     secondary_button,
@@ -65,6 +84,18 @@ def _safe_int(value: str) -> int | None:
         return None
 
 
+def _format_size(num_bytes: Any) -> str:
+    try:
+        n = int(num_bytes)
+    except Exception:
+        return ""
+    if n >= 1024 * 1024:
+        return f"{n / 1024 / 1024:.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
 @dataclass
 class QueueItem:
     item_id: int
@@ -81,23 +112,24 @@ class QueueItem:
     result: Any = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     widgets: dict[str, Any] = field(default_factory=dict)
+    title: str | None = None
+    thumb_path: str | None = None
+    added_at: datetime = field(default_factory=lambda: datetime.now())
+    percent: float | None = None
+    speed: str = ""
+    eta: str = ""
 
 
 class MainView(tk.Frame):
-    def __init__(
-        self,
-        master: tk.Misc,
-        *,
-        theme,
-        config: dict,
-        on_open_onboarding: Callable[[], None],
-        on_toggle_theme: Callable[[], None],
-    ) -> None:
+    def __init__(self, master, *, theme, config: dict, on_toggle_theme, initial_page: str = "download", on_page_change=None) -> None:
         super().__init__(master, bg=theme.bg)
         self.theme = theme
         self.config = dict(config)
-        self.on_open_onboarding = on_open_onboarding
         self.on_toggle_theme = on_toggle_theme
+        self.on_page_change = on_page_change
+        self._current_page = (
+            initial_page if initial_page in {"download", "history", "setup"} else "download"
+        )
 
         self.ui_queue: queue.Queue[Any] = queue.Queue()
         self._poll_job: str | None = None
@@ -111,12 +143,18 @@ class MainView(tk.Frame):
         self._stop_all = False
         self._paused = False
 
-        self._log_visible = True
+        self._log_lines: list[str] = []
         self._log_line_count = 0
         self._log_max_lines = 800
+        self._logs_popup: tk.Toplevel | None = None
+        self._logs_text: tk.Text | None = None
         self._destroyed = False
         self._clear_history_armed = False
         self._clear_history_arm_job: str | None = None
+
+        self._pages: dict[str, tk.Frame] = {}
+        self._nav_buttons: dict[str, tk.Button] = {}
+        self._setup_view: OnboardingView | None = None
 
         self._build_ui()
         self._refresh_history_tree()
@@ -125,67 +163,227 @@ class MainView(tk.Frame):
         self.bind("<Destroy>", self._on_destroy)
 
     # ------------------------------------------------------------------
-    # UI construction
+    # UI construction: sidebar + pages
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         t = self.theme
 
-        # Footer pinned to bottom first.
-        self.footer = tk.Frame(self, bg=t.surface, padx=20, pady=10)
-        self.footer.pack(side=tk.BOTTOM, fill=tk.X)
-        tk.Frame(self, bg=t.border, height=1).pack(side=tk.BOTTOM, fill=tk.X)
+        self.columnconfigure(0, weight=0)
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(0, weight=1)
 
-        footer_left = tk.Frame(self.footer, bg=t.surface)
-        footer_left.pack(side=tk.LEFT, anchor="w")
+        self._build_sidebar()
+
+        content = tk.Frame(self, bg=t.bg)
+        content.grid(row=0, column=1, sticky="nsew")
+        content.columnconfigure(0, weight=1)
+        content.rowconfigure(0, weight=1)
+
+        self._page_download = tk.Frame(content, bg=t.bg)
+        self._page_history = tk.Frame(content, bg=t.bg)
+        self._page_setup = tk.Frame(content, bg=t.bg)
+        for page in (self._page_download, self._page_history, self._page_setup):
+            page.grid(row=0, column=0, sticky="nsew")
+        self._pages = {
+            "download": self._page_download,
+            "history": self._page_history,
+            "setup": self._page_setup,
+        }
+
+        self._build_download_page(self._page_download)
+        self._build_history_page(self._page_history)
+        self._build_setup_page(self._page_setup)
+
+        # Single wheel dispatch: scroll whichever scrollable page is showing.
+        try:
+            self.canvas.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
+            self.canvas.bind_all("<Button-4>", self._on_mousewheel_linux, add="+")
+            self.canvas.bind_all("<Button-5>", self._on_mousewheel_linux, add="+")
+        except Exception:
+            pass
+
+        # Initial page, without notifying on_page_change (nothing changed yet).
+        try:
+            self._pages[self._current_page].tkraise()
+        except Exception:
+            pass
+        self._restyle_nav_buttons()
+        self._sync_sidebar_guards()
+
+    def _build_sidebar(self) -> None:
+        t = self.theme
+
+        # Outer frame is the 1px right border; inner frame is the sidebar.
+        outer = tk.Frame(self, bg=t.border, width=201)
+        outer.grid(row=0, column=0, sticky="nsew")
+        outer.grid_propagate(False)
+        sidebar = tk.Frame(outer, bg=t.surface)
+        sidebar.pack(fill=tk.BOTH, expand=True, padx=(0, 1))
+        self.sidebar = sidebar
+
+        logo_row = tk.Frame(sidebar, bg=t.surface)
+        logo_row.pack(fill=tk.X, padx=14, pady=(16, 14))
+        logo_font = (FONT_FAMILY, 16, "bold")
+        tk.Label(logo_row, text="Stream", font=logo_font, bg=t.surface, fg=t.text).pack(side=tk.LEFT)
+        tk.Label(logo_row, text="Get", font=logo_font, bg=t.surface, fg=t.accent).pack(side=tk.LEFT)
         tk.Label(
-            footer_left,
-            text="Developed by Md. Imran Ali",
+            logo_row,
+            text=f" v{APP_VERSION} ",
             font=FONT_SMALL_BOLD,
+            bg=t.surface_alt,
+            fg=t.accent,
+            padx=4,
+            pady=1,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        for name, label in (("download", "Download"), ("history", "History"), ("setup", "Setup")):
+            btn = tk.Button(
+                sidebar,
+                text=label,
+                font=FONT_BODY_BOLD,
+                bg=t.surface,
+                fg=t.text_dim,
+                activebackground=t.surface_alt,
+                activeforeground=t.text,
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                cursor="hand2",
+                anchor="w",
+                padx=14,
+                pady=8,
+                command=lambda n=name: self._show_page(n),
+            )
+            btn.pack(fill=tk.X, padx=8, pady=(0, 4))
+            self._nav_buttons[name] = btn
+        self._download_nav_button = self._nav_buttons.get("download")
+        self._history_nav_button = self._nav_buttons.get("history")
+        self._setup_nav_button = self._nav_buttons.get("setup")
+
+        tk.Frame(sidebar, bg=t.surface).pack(fill=tk.BOTH, expand=True)
+
+        self._logs_button = secondary_button(sidebar, "Logs", self._open_logs, t)
+        self._logs_button.pack(fill=tk.X, padx=8, pady=(0, 8))
+
+        theme_label = "Light mode" if t.name == "dark" else "Dark mode"
+        self._theme_toggle_button = secondary_button(sidebar, theme_label, self.on_toggle_theme, t)
+        self._theme_toggle_button.pack(fill=tk.X, padx=8, pady=(0, 12))
+
+        tk.Label(
+            sidebar,
+            text="Md. Imran Ali",
+            font=FONT_SMALL,
             bg=t.surface,
-            fg=t.text,
-        ).pack(anchor="w")
-        links = tk.Frame(footer_left, bg=t.surface)
-        links.pack(anchor="w", pady=(4, 0))
+            fg=t.text_dim,
+            anchor="w",
+        ).pack(fill=tk.X, padx=14)
+        links = tk.Frame(sidebar, bg=t.surface)
+        links.pack(fill=tk.X, padx=14, pady=(2, 6))
         self._link_button(links, "GitHub", "https://github.com/Imran-Ali-101/").pack(side=tk.LEFT, padx=(0, 10))
         self._link_button(links, "LinkedIn", "https://www.linkedin.com/in/imran-ali101/").pack(side=tk.LEFT, padx=(0, 10))
         self._link_button(links, "Email", "mailto:imran.28279@gmail.com").pack(side=tk.LEFT)
 
         tk.Label(
-            self.footer,
+            sidebar,
             text=f"StreamGet v{APP_VERSION}",
             font=FONT_SMALL,
             bg=t.surface,
             fg=t.text_dim,
-        ).pack(side=tk.RIGHT, anchor="e")
+            anchor="w",
+        ).pack(fill=tk.X, padx=14, pady=(0, 14))
 
-        # Scrollable content area.
-        self.canvas = tk.Canvas(self, bg=t.bg, highlightthickness=0, bd=0)
-        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+    def _restyle_nav_buttons(self) -> None:
+        t = self.theme
+        for name, btn in self._nav_buttons.items():
+            try:
+                if name == self._current_page:
+                    btn.configure(
+                        bg=t.accent,
+                        fg=t.on_accent,
+                        activebackground=t.accent_hover,
+                        activeforeground=t.on_accent,
+                    )
+                else:
+                    btn.configure(
+                        bg=t.surface,
+                        fg=t.text_dim,
+                        activebackground=t.surface_alt,
+                        activeforeground=t.text,
+                    )
+            except Exception:
+                pass
 
-        self.page = tk.Frame(self.canvas, bg=t.bg)
-        self._page_window = self.canvas.create_window((0, 0), window=self.page, anchor="nw")
-        self.page.bind("<Configure>", self._on_page_configure)
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
-        # Mouse wheel (Linux/Windows/macOS variants)
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel, add="+")
-        self.canvas.bind_all("<Button-4>", self._on_mousewheel_linux, add="+")
-        self.canvas.bind_all("<Button-5>", self._on_mousewheel_linux, add="+")
+    def _show_page(self, name: str) -> None:
+        if name not in self._pages:
+            name = "download"
+        self._current_page = name
+        try:
+            self._pages[name].tkraise()
+        except Exception:
+            pass
+        self._restyle_nav_buttons()
+        if self.on_page_change is not None:
+            try:
+                self.on_page_change(name)
+            except Exception:
+                pass
+        if name == "history":
+            self._refresh_history_tree()
+        self._sync_sidebar_guards()
 
-        content = tk.Frame(self.page, bg=t.bg, padx=20, pady=16)
-        content.pack(fill=tk.BOTH, expand=True)
+    def _setup_installing(self) -> bool:
+        try:
+            return bool(getattr(self._setup_view, "installing", False))
+        except Exception:
+            return False
 
-        self._build_header(content)
-        self._build_dep_banner(content)
-        self._build_url_section(content)
-        self._build_controls_section(content)
-        self._build_action_row(content)
-        self._build_status_line(content)
-        self._build_queue_section(content)
-        self._build_history_section(content)
-        self._build_log_section(content)
+    def _sync_sidebar_guards(self) -> None:
+        """Sync sidebar disabled states: nav/theme off while a download runs
+        (a view rebuild would cancel it); theme also off while onboarding
+        installs tools. Logs stays enabled. Cheap; called every poll tick."""
+        if self._destroyed:
+            return
+        try:
+            active = self._active_item_id is not None
+        except Exception:
+            active = False
+        for btn in getattr(self, "_nav_buttons", {}).values():
+            self._set_button_enabled(btn, not active)
+        theme_btn = getattr(self, "_theme_toggle_button", None)
+        if theme_btn is not None:
+            self._set_button_enabled(theme_btn, (not active) and (not self._setup_installing()))
+
+    def _set_view_switch_actions_enabled(self, enabled: bool) -> None:
+        """Enable/disable actions that rebuild the view (would cancel active download)."""
+        if not enabled:
+            for btn in getattr(self, "_nav_buttons", {}).values():
+                self._set_button_enabled(btn, False)
+            theme_btn = getattr(self, "_theme_toggle_button", None)
+            if theme_btn is not None:
+                self._set_button_enabled(theme_btn, False)
+        else:
+            self._sync_sidebar_guards()
+
+    def _build_setup_page(self, parent: tk.Misc) -> None:
+        self._setup_view = OnboardingView(
+            parent,
+            theme=self.theme,
+            config=self.config,
+            on_finish=lambda: self._show_page("download"),
+            on_toggle_theme=self.on_toggle_theme,
+            embedded=True,
+        )
+        self._setup_view.pack(fill=tk.BOTH, expand=True)
+
+    # ------------------------------------------------------------------
+    # Scrollable pages (mouse wheel + canvas configure)
+    # ------------------------------------------------------------------
+    def _active_scroll_canvas(self):
+        if self._current_page == "history":
+            return getattr(self, "_history_canvas", None)
+        if self._current_page == "download":
+            return getattr(self, "canvas", None)
+        return None
 
     def _on_page_configure(self, _event: tk.Event | None = None) -> None:
         try:
@@ -199,30 +397,46 @@ class MainView(tk.Frame):
         except Exception:
             pass
 
+    def _on_history_page_configure(self, _event: tk.Event | None = None) -> None:
+        try:
+            self._history_canvas.configure(scrollregion=self._history_canvas.bbox("all"))
+        except Exception:
+            pass
+
+    def _on_history_canvas_configure(self, event: tk.Event) -> None:
+        try:
+            self._history_canvas.itemconfigure(self._history_page_window, width=event.width)
+        except Exception:
+            pass
+
     def _on_mousewheel(self, event: tk.Event) -> None:
-        # Only scroll if this view still exists.
         if self._destroyed:
+            return
+        canvas = self._active_scroll_canvas()
+        if canvas is None:
             return
         try:
             delta = event.delta
             if delta == 0:
                 return
-            # Windows/macOS: delta is multiple of 120; Linux sometimes uses other values.
             step = -1 if delta > 0 else 1
             if abs(delta) >= 120:
                 step = int(-delta / 120)
-            self.canvas.yview_scroll(step, "units")
+            canvas.yview_scroll(step, "units")
         except Exception:
             pass
 
     def _on_mousewheel_linux(self, event: tk.Event) -> None:
         if self._destroyed:
             return
+        canvas = self._active_scroll_canvas()
+        if canvas is None:
+            return
         try:
             if event.num == 4:
-                self.canvas.yview_scroll(-1, "units")
+                canvas.yview_scroll(-1, "units")
             elif event.num == 5:
-                self.canvas.yview_scroll(1, "units")
+                canvas.yview_scroll(1, "units")
         except Exception:
             pass
 
@@ -237,8 +451,8 @@ class MainView(tk.Frame):
             cursor="hand2",
         )
         lbl.bind("<Button-1>", lambda _e, u=url: self._open_url(u))
-        lbl.bind("<Enter>", lambda _e: lbl.configure(fg=t.accent_hover))
-        lbl.bind("<Leave>", lambda _e: lbl.configure(fg=t.accent))
+        lbl.bind("<Enter>", lambda _e, w=lbl: w.configure(fg=t.accent_hover))
+        lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(fg=t.accent))
         return lbl
 
     def _open_url(self, url: str) -> None:
@@ -248,43 +462,33 @@ class MainView(tk.Frame):
             self._log(f"Could not open link: {exc}")
 
     # ------------------------------------------------------------------
-    # Header / banner
+    # Download page
     # ------------------------------------------------------------------
-    def _build_header(self, parent: tk.Misc) -> None:
+    def _build_download_page(self, parent: tk.Misc) -> None:
         t = self.theme
-        header = tk.Frame(parent, bg=t.bg)
-        header.pack(fill=tk.X, pady=(0, 12))
 
-        left = tk.Frame(header, bg=t.bg)
-        left.pack(side=tk.LEFT, anchor="w")
-        title_row = tk.Frame(left, bg=t.bg)
-        title_row.pack(anchor="w")
-        tk.Label(title_row, text="Stream", font=FONT_TITLE, bg=t.bg, fg=t.text).pack(side=tk.LEFT)
-        tk.Label(title_row, text="Get", font=FONT_TITLE, bg=t.bg, fg=t.accent).pack(side=tk.LEFT)
-        tk.Label(
-            title_row,
-            text=f"  v{APP_VERSION}  ",
-            font=FONT_SMALL_BOLD,
-            bg=t.surface_alt,
-            fg=t.accent,
-            padx=6,
-            pady=2,
-        ).pack(side=tk.LEFT, padx=(10, 0))
-        tk.Label(
-            left,
-            text="Download videos and playlists with a simple, reliable queue.",
-            font=FONT_SMALL,
-            bg=t.bg,
-            fg=t.text_dim,
-        ).pack(anchor="w", pady=(4, 0))
+        self.canvas = tk.Canvas(parent, bg=t.bg, highlightthickness=0, bd=0)
+        self.scrollbar = ttk.Scrollbar(parent, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-        right = tk.Frame(header, bg=t.bg)
-        right.pack(side=tk.RIGHT, anchor="e")
-        self._setup_button = secondary_button(right, "Setup tools", self.on_open_onboarding, t)
-        self._setup_button.pack(side=tk.LEFT, padx=(0, 8))
-        theme_label = "Light mode" if t.name == "dark" else "Dark mode"
-        self._theme_toggle_button = secondary_button(right, theme_label, self.on_toggle_theme, t)
-        self._theme_toggle_button.pack(side=tk.LEFT)
+        self._download_inner = tk.Frame(self.canvas, bg=t.bg)
+        self.page = self._download_inner
+        self._page_window = self.canvas.create_window((0, 0), window=self._download_inner, anchor="nw")
+        self._download_inner.bind("<Configure>", self._on_page_configure)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+
+        content = tk.Frame(self._download_inner, bg=t.bg, padx=20, pady=16)
+        content.pack(fill=tk.BOTH, expand=True)
+        self._download_content = content
+
+        self._build_dep_banner(content)
+        self._build_url_section(content)
+        self._build_controls_section(content)
+        self._build_action_row(content)
+        self._build_status_line(content)
+        self._build_queue_section(content)
 
     def _build_dep_banner(self, parent: tk.Misc) -> None:
         t = self.theme
@@ -298,32 +502,25 @@ class MainView(tk.Frame):
             fg=t.warning,
             justify="left",
         ).pack(side=tk.LEFT, anchor="w")
-        self._banner_setup_button = secondary_button(self.dep_banner, "Open setup", self.on_open_onboarding, t)
+        self._banner_setup_button = secondary_button(
+            self.dep_banner, "Open setup", lambda: self._show_page("setup"), t
+        )
         self._banner_setup_button.pack(side=tk.RIGHT)
         self._deps_ready = None
-
-    def _set_view_switch_actions_enabled(self, enabled: bool) -> None:
-        """Enable/disable actions that rebuild the view (would cancel active download)."""
-        for name in ("_setup_button", "_theme_toggle_button", "_banner_setup_button"):
-            btn = getattr(self, name, None)
-            if btn is None:
-                continue
-            try:
-                btn.configure(state=tk.NORMAL if enabled else tk.DISABLED)
-            except Exception:
-                pass
 
     def _show_dep_banner(self, show: bool) -> None:
         try:
             if show:
                 if not self.dep_banner.winfo_ismapped():
-                    # place after header (second child area) by packing near top of scroll content
-                    self.dep_banner.pack(fill=tk.X, pady=(0, 12), after=self.dep_banner.master.winfo_children()[0])
+                    anchor = getattr(self, "_url_section_title", None)
+                    if anchor is not None:
+                        self.dep_banner.pack(fill=tk.X, pady=(0, 12), before=anchor)
+                    else:
+                        self.dep_banner.pack(fill=tk.X, pady=(0, 12))
             else:
                 if self.dep_banner.winfo_ismapped():
                     self.dep_banner.pack_forget()
         except Exception:
-            # Fallback: simple pack/forget
             try:
                 if show:
                     self.dep_banner.pack(fill=tk.X, pady=(0, 12))
@@ -337,7 +534,8 @@ class MainView(tk.Frame):
     # ------------------------------------------------------------------
     def _build_url_section(self, parent: tk.Misc) -> None:
         t = self.theme
-        section_title(parent, "Video link", t).pack(anchor="w", pady=(0, 8))
+        self._url_section_title = section_title(parent, "Video link", t)
+        self._url_section_title.pack(anchor="w", pady=(0, 8))
         card = tk.Frame(parent, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=12, pady=12)
         card.pack(fill=tk.X, pady=(0, 14))
 
@@ -434,20 +632,19 @@ class MainView(tk.Frame):
         self.url_error_var.set(message or "")
 
     # ------------------------------------------------------------------
-    # Controls
+    # Controls: download settings grid
     # ------------------------------------------------------------------
     def _build_controls_section(self, parent: tk.Misc) -> None:
         t = self.theme
         section_title(parent, "Download settings", t).pack(anchor="w", pady=(0, 8))
         card = tk.Frame(parent, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=12, pady=12)
         card.pack(fill=tk.X, pady=(0, 14))
+        card.columnconfigure(0, weight=1)
+        card.columnconfigure(1, weight=1)
 
-        # Row 1: quality/format/open-after
-        row1 = tk.Frame(card, bg=t.surface)
-        row1.pack(fill=tk.X, pady=(0, 10))
-
-        q_wrap = tk.Frame(row1, bg=t.surface)
-        q_wrap.pack(side=tk.LEFT, padx=(0, 16))
+        # Row 0: Quality (col 0) | Format (col 1)
+        q_wrap = tk.Frame(card, bg=t.surface)
+        q_wrap.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         tk.Label(q_wrap, text="Quality", font=FONT_SMALL_BOLD, bg=t.surface, fg=t.text).pack(anchor="w")
         self.quality_var = tk.StringVar(value=self._config_quality_label())
         self.quality_dropdown = styled_dropdown(
@@ -460,8 +657,8 @@ class MainView(tk.Frame):
         )
         self.quality_dropdown.pack(anchor="w", pady=(4, 0))
 
-        f_wrap = tk.Frame(row1, bg=t.surface)
-        f_wrap.pack(side=tk.LEFT, padx=(0, 16))
+        f_wrap = tk.Frame(card, bg=t.surface)
+        f_wrap.grid(row=0, column=1, sticky="ew")
         tk.Label(f_wrap, text="Format", font=FONT_SMALL_BOLD, bg=t.surface, fg=t.text).pack(anchor="w")
         self.format_var = tk.StringVar(value=self._config_format_label())
         self.format_dropdown = styled_dropdown(
@@ -474,9 +671,83 @@ class MainView(tk.Frame):
         )
         self.format_dropdown.pack(anchor="w", pady=(4, 0))
 
+        # Row 1: Save location label spanning both columns
+        tk.Label(card, text="Save location", font=FONT_SMALL_BOLD, bg=t.surface, fg=t.text, anchor="w").grid(
+            row=1, column=0, columnspan=2, sticky="ew", pady=(10, 4)
+        )
+
+        # Row 2: folder entry (col 0, expands) | Browse… + Open folder (col 1)
+        self.folder_var = tk.StringVar(value=str(self.config.get("last_folder", str(Path.home() / "Videos"))))
+        self.folder_entry = tk.Entry(
+            card,
+            textvariable=self.folder_var,
+            font=FONT_BODY,
+            bg=t.bg,
+            fg=t.text,
+            insertbackground=t.text,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=t.border,
+            highlightcolor=t.accent,
+            state="readonly",
+            readonlybackground=t.bg,
+        )
+        self.folder_entry.grid(row=2, column=0, sticky="ew", padx=(0, 8), ipady=7)
+
+        folder_btns = tk.Frame(card, bg=t.surface)
+        folder_btns.grid(row=2, column=1, sticky="w")
+        secondary_button(folder_btns, "Browse…", self._browse_folder, t).pack(side=tk.LEFT, padx=(0, 8))
+        secondary_button(folder_btns, "Open folder", self._open_save_folder, t).pack(side=tk.LEFT)
+
+        # Row 3: playlist range (col 0) | Open file when finished (col 1)
+        range_wrap = tk.Frame(card, bg=t.surface)
+        range_wrap.grid(row=3, column=0, sticky="w", pady=(10, 0))
+        tk.Label(range_wrap, text="Playlist range", font=FONT_SMALL_BOLD, bg=t.surface, fg=t.text).pack(anchor="w")
+        range_row = tk.Frame(range_wrap, bg=t.surface)
+        range_row.pack(anchor="w", pady=(4, 0))
+        tk.Label(range_row, text="From", font=FONT_SMALL, bg=t.surface, fg=t.text_dim).pack(side=tk.LEFT)
+        self.range_start_var = tk.StringVar()
+        self.range_start_entry = tk.Entry(
+            range_row,
+            textvariable=self.range_start_var,
+            font=FONT_BODY,
+            bg=t.bg,
+            fg=t.text,
+            insertbackground=t.text,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=t.border,
+            highlightcolor=t.accent,
+            width=6,
+        )
+        self.range_start_entry.pack(side=tk.LEFT, padx=(6, 14), ipady=5)
+        tk.Label(range_row, text="To", font=FONT_SMALL, bg=t.surface, fg=t.text_dim).pack(side=tk.LEFT)
+        self.range_end_var = tk.StringVar()
+        self.range_end_entry = tk.Entry(
+            range_row,
+            textvariable=self.range_end_var,
+            font=FONT_BODY,
+            bg=t.bg,
+            fg=t.text,
+            insertbackground=t.text,
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground=t.border,
+            highlightcolor=t.accent,
+            width=6,
+        )
+        self.range_end_entry.pack(side=tk.LEFT, padx=(6, 12), ipady=5)
+        tk.Label(
+            range_row,
+            text="(blank = all)",
+            font=FONT_SMALL,
+            bg=t.surface,
+            fg=t.text_dim,
+        ).pack(side=tk.LEFT)
+
         self.open_after_var = tk.BooleanVar(value=bool(self.config.get("open_after", False)))
         self.open_after_cb = tk.Checkbutton(
-            row1,
+            card,
             text="Open file when finished",
             variable=self.open_after_var,
             command=self._on_open_after_changed,
@@ -491,78 +762,7 @@ class MainView(tk.Frame):
             bd=0,
             padx=4,
         )
-        self.open_after_cb.pack(side=tk.LEFT, anchor="s", pady=(18, 0))
-
-        # Row 2: save location
-        row2 = tk.Frame(card, bg=t.surface)
-        row2.pack(fill=tk.X, pady=(0, 10))
-        tk.Label(row2, text="Save location", font=FONT_SMALL_BOLD, bg=t.surface, fg=t.text).pack(anchor="w")
-        row2b = tk.Frame(card, bg=t.surface)
-        row2b.pack(fill=tk.X, pady=(0, 10))
-        self.folder_var = tk.StringVar(value=str(self.config.get("last_folder", str(Path.home() / "Videos"))))
-        self.folder_entry = tk.Entry(
-            row2b,
-            textvariable=self.folder_var,
-            font=FONT_BODY,
-            bg=t.bg,
-            fg=t.text,
-            insertbackground=t.text,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=t.border,
-            highlightcolor=t.accent,
-            state="readonly",
-            readonlybackground=t.bg,
-        )
-        self.folder_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=7, padx=(0, 8))
-        secondary_button(row2b, "Browse…", self._browse_folder, t).pack(side=tk.LEFT, padx=(0, 8))
-        secondary_button(row2b, "Open folder", self._open_save_folder, t).pack(side=tk.LEFT)
-
-        # Row 3: playlist range
-        row3 = tk.Frame(card, bg=t.surface)
-        row3.pack(fill=tk.X)
-        tk.Label(row3, text="Playlist range", font=FONT_SMALL_BOLD, bg=t.surface, fg=t.text).pack(anchor="w")
-        row3b = tk.Frame(card, bg=t.surface)
-        row3b.pack(fill=tk.X, pady=(4, 0))
-        tk.Label(row3b, text="From", font=FONT_SMALL, bg=t.surface, fg=t.text_dim).pack(side=tk.LEFT)
-        self.range_start_var = tk.StringVar()
-        self.range_start_entry = tk.Entry(
-            row3b,
-            textvariable=self.range_start_var,
-            font=FONT_BODY,
-            bg=t.bg,
-            fg=t.text,
-            insertbackground=t.text,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=t.border,
-            highlightcolor=t.accent,
-            width=6,
-        )
-        self.range_start_entry.pack(side=tk.LEFT, padx=(6, 14), ipady=5)
-        tk.Label(row3b, text="To", font=FONT_SMALL, bg=t.surface, fg=t.text_dim).pack(side=tk.LEFT)
-        self.range_end_var = tk.StringVar()
-        self.range_end_entry = tk.Entry(
-            row3b,
-            textvariable=self.range_end_var,
-            font=FONT_BODY,
-            bg=t.bg,
-            fg=t.text,
-            insertbackground=t.text,
-            relief="flat",
-            highlightthickness=1,
-            highlightbackground=t.border,
-            highlightcolor=t.accent,
-            width=6,
-        )
-        self.range_end_entry.pack(side=tk.LEFT, padx=(6, 12), ipady=5)
-        tk.Label(
-            row3b,
-            text="(blank = all)",
-            font=FONT_SMALL,
-            bg=t.surface,
-            fg=t.text_dim,
-        ).pack(side=tk.LEFT)
+        self.open_after_cb.grid(row=3, column=1, sticky="ws", padx=(10, 0), pady=(10, 0))
 
         # Bind after widgets exist.
         self._bind_url_placeholder()
@@ -609,7 +809,6 @@ class MainView(tk.Frame):
         try:
             Path(selected).mkdir(parents=True, exist_ok=True)
         except Exception:
-            # Keep the selection anyway; download will surface errors later.
             pass
         self.folder_var.set(selected)
         self.config = update_config(last_folder=selected)
@@ -682,14 +881,14 @@ class MainView(tk.Frame):
         else:
             self.status_main_label.configure(fg=t.text)
 
-    def _set_button_enabled(self, button: tk.Button, enabled: bool) -> None:
+    def _set_button_enabled(self, button, enabled: bool) -> None:
         try:
             button.configure(state=tk.NORMAL if enabled else tk.DISABLED)
         except Exception:
             pass
 
     # ------------------------------------------------------------------
-    # Queue section
+    # Queue section (rows directly in the page, no card-in-card)
     # ------------------------------------------------------------------
     def _build_queue_section(self, parent: tk.Misc) -> None:
         t = self.theme
@@ -705,32 +904,32 @@ class MainView(tk.Frame):
             fg=t.text_dim,
         ).pack(side=tk.LEFT, padx=(10, 0))
 
-        self.queue_card = tk.Frame(parent, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=10, pady=10)
-        self.queue_card.pack(fill=tk.X, pady=(0, 14))
+        self.queue_items_frame = tk.Frame(parent, bg=t.bg)
+        self.queue_items_frame.pack(fill=tk.X, pady=(0, 14))
 
         self.queue_empty_label = tk.Label(
-            self.queue_card,
+            self.queue_items_frame,
             text="No downloads queued yet.",
             font=FONT_BODY,
-            bg=t.surface,
+            bg=t.bg,
             fg=t.text_dim,
             anchor="w",
             justify="left",
         )
         self.queue_empty_label.pack(fill=tk.X, anchor="w")
 
-        self.queue_items_frame = tk.Frame(self.queue_card, bg=t.surface)
-        self.queue_items_frame.pack(fill=tk.X)
-
     def _refresh_queue_count(self) -> None:
         n = len(self._items)
         self.queue_count_var.set(f"{n} item" if n == 1 else f"{n} items")
-        if n == 0:
-            if not self.queue_empty_label.winfo_ismapped():
-                self.queue_empty_label.pack(fill=tk.X, anchor="w")
-        else:
-            if self.queue_empty_label.winfo_ismapped():
-                self.queue_empty_label.pack_forget()
+        try:
+            if n == 0:
+                if not self.queue_empty_label.winfo_ismapped():
+                    self.queue_empty_label.pack(fill=tk.X, anchor="w")
+            else:
+                if self.queue_empty_label.winfo_ismapped():
+                    self.queue_empty_label.pack_forget()
+        except Exception:
+            pass
 
     def _parse_playlist_range(self) -> tuple[int | None, int | None] | None:
         start_raw = (self.range_start_var.get() or "").strip()
@@ -784,20 +983,20 @@ class MainView(tk.Frame):
             playlist_end=end,
             status="queued",
             status_text="Queued",
+            added_at=datetime.now(),
         )
         self._next_item_id += 1
         self._items.append(item)
         self._item_by_id[item.item_id] = item
         self._build_queue_row(item)
         self._refresh_queue_count()
+        self._start_meta_fetch(item)
         self._set_url_error("")
-        # Clear URL for next entry.
         self._set_url_placeholder()
         self._log(f"Queued: {url}")
         self._set_status("Ready", f"{len(self._items)} item(s) in queue.")
 
     def _on_download_all(self) -> None:
-        # If queue is empty but URL is filled, enqueue it first.
         if not self._items:
             url = self._get_url()
             if url:
@@ -805,7 +1004,6 @@ class MainView(tk.Frame):
         if not self._items:
             self._set_url_error("Add a link to the queue first.")
             return
-        # Start if nothing active.
         self._stop_all = False
         if self._active_item_id is None:
             self._start_next_queued()
@@ -813,7 +1011,6 @@ class MainView(tk.Frame):
             self._set_status("Downloading…", "Already downloading. New items will run after the current one.")
 
     def _on_stop(self) -> None:
-        # Stop active and prevent auto-starting remaining items.
         self._stop_all = True
         if self._active_item_id is None:
             self._set_status("Stopped", "No active download.")
@@ -823,7 +1020,6 @@ class MainView(tk.Frame):
             return
         item.cancel_event.set()
         if self._paused and self._active_engine is not None:
-            # Resume the process so it can observe termination.
             try:
                 self._active_engine.resume()
             except Exception:
@@ -833,145 +1029,170 @@ class MainView(tk.Frame):
         self._set_status("Stopping…", "Cancelling the current download.")
         self._set_button_enabled(self.stop_button, False)
 
+    # ------------------------------------------------------------------
+    # Queue rows
+    # ------------------------------------------------------------------
+    def _fit_wraplength(self, label, event) -> None:
+        try:
+            new_wraplength = max(240, event.width)
+        except Exception:
+            return
+        try:
+            current_wraplength = int(label.cget("wraplength"))
+        except Exception:
+            current_wraplength = 0
+        if abs(new_wraplength - current_wraplength) < 2:
+            return
+        try:
+            label.configure(wraplength=new_wraplength)
+        except Exception:
+            pass
+
+    def _bind_wraplength(self, label) -> None:
+        try:
+            label.bind("<Configure>", lambda e, lbl=label: self._fit_wraplength(lbl, e))
+        except Exception:
+            pass
+
+    def _progress_text(self, item: QueueItem, paused: bool | None = None) -> str:
+        if paused is None:
+            paused = item.status == "paused"
+        parts: list[str] = []
+        if item.percent is not None:
+            try:
+                parts.append(f"{item.percent:.0f}%")
+            except Exception:
+                pass
+        if item.speed:
+            parts.append(item.speed)
+        parts.append(f"remaining {item.eta or '—'}")
+        text = " · ".join(parts)
+        return f"Paused · {text}" if paused else text
+
+    def _make_thumb_widgets(self, parent) -> tuple[tk.Frame, tk.Label]:
+        t = self.theme
+        frame = tk.Frame(parent, bg=t.surface_alt, width=132, height=74)
+        frame.grid_propagate(False)
+        label = tk.Label(
+            frame,
+            text="No preview",
+            font=FONT_SMALL,
+            bg=t.surface_alt,
+            fg=t.text_dim,
+            anchor="center",
+        )
+        label.place(relx=0.5, rely=0.5, anchor="center")
+        return frame, label
+
+    def _load_thumb_into_label(self, path_str: str, label) -> bool:
+        try:
+            img = tk.PhotoImage(file=str(path_str))
+            factor = max(1, (img.width() + 131) // 132)
+            if factor > 1:
+                img = img.subsample(factor, factor)
+            label.configure(image=img, text="")
+            try:
+                label.image = img
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def _small_row_button(self, parent, text: str, command) -> tk.Button:
+        t = self.theme
+        return tk.Button(
+            parent,
+            text=text,
+            font=FONT_SMALL,
+            bg=t.surface_alt,
+            fg=t.text,
+            activebackground=t.border,
+            activeforeground=t.text,
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=4,
+            cursor="hand2",
+            command=command,
+        )
+
     def _build_queue_row(self, item: QueueItem) -> None:
         t = self.theme
         row = tk.Frame(self.queue_items_frame, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=10, pady=8)
         row.pack(fill=tk.X, pady=(0, 8))
+        row.columnconfigure(1, weight=1)
+        row.columnconfigure(2, minsize=96)
 
-        top = tk.Frame(row, bg=t.surface)
-        top.pack(fill=tk.X)
+        thumb_frame, thumb_label = self._make_thumb_widgets(row)
+        thumb_frame.grid(row=0, column=0, sticky="nw")
+
+        middle = tk.Frame(row, bg=t.surface)
+        middle.grid(row=0, column=1, sticky="ew", padx=(12, 8))
         title = tk.Label(
-            top,
-            text=_shorten(item.url, 90),
+            middle,
+            text=_shorten(item.url, 72),
             font=FONT_BODY_BOLD,
             bg=t.surface,
             fg=t.text,
             anchor="w",
             justify="left",
-            wraplength=700,
+            wraplength=420,
         )
-        title.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        btns = tk.Frame(top, bg=t.surface)
-        btns.pack(side=tk.RIGHT, anchor="n")
-
-        pause_btn = tk.Button(
-            btns,
-            text="Pause",
-            font=FONT_SMALL,
-            bg=t.surface_alt,
-            fg=t.text,
-            activebackground=t.border,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=4,
-            cursor="hand2",
-            command=lambda i=item.item_id: self._toggle_pause(i),
-        )
-        pause_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        cancel_btn = tk.Button(
-            btns,
-            text="Cancel",
-            font=FONT_SMALL,
-            bg=t.surface_alt,
-            fg=t.text,
-            activebackground=t.border,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=4,
-            cursor="hand2",
-            command=lambda i=item.item_id: self._cancel_item(i),
-        )
-        cancel_btn.pack(side=tk.LEFT, padx=(0, 6))
-
-        remove_btn = tk.Button(
-            btns,
-            text="Remove",
-            font=FONT_SMALL,
-            bg=t.surface_alt,
-            fg=t.text,
-            activebackground=t.border,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=4,
-            cursor="hand2",
-            command=lambda i=item.item_id: self._remove_item(i),
-        )
-        remove_btn.pack(side=tk.LEFT)
-
+        title.pack(fill=tk.X, anchor="w")
+        self._bind_wraplength(title)
         meta = tk.Label(
-            row,
-            text=f"{item.quality} · {item.container.upper()} · {item.save_dir}",
+            middle,
+            text="",
             font=FONT_SMALL,
             bg=t.surface,
             fg=t.text_dim,
             anchor="w",
             justify="left",
-            wraplength=760,
+            wraplength=420,
         )
-        meta.pack(fill=tk.X, pady=(4, 2))
-
+        meta.pack(fill=tk.X, pady=(2, 2))
+        self._bind_wraplength(meta)
         status = tk.Label(
-            row,
+            middle,
             text=item.status_text,
             font=FONT_SMALL,
             bg=t.surface,
             fg=t.text_dim,
             anchor="w",
             justify="left",
-            wraplength=760,
+            wraplength=420,
         )
-        status.pack(fill=tk.X, pady=(0, 6))
+        status.pack(fill=tk.X)
+        self._bind_wraplength(status)
 
-        pbar = ttk.Progressbar(row, orient="horizontal", mode="determinate", maximum=100)
-        pbar.pack(fill=tk.X)
+        right = tk.Frame(row, bg=t.surface, width=96)
+        right.grid(row=0, column=2, sticky="new")
+        pause_btn = self._small_row_button(right, "Pause", lambda i=item.item_id: self._toggle_pause(i))
+        pause_btn.pack(fill=tk.X, pady=(0, 6))
+        cancel_btn = self._small_row_button(right, "Cancel", lambda i=item.item_id: self._cancel_item(i))
+        cancel_btn.pack(fill=tk.X, pady=(0, 6))
+        open_file_btn = self._small_row_button(right, "Open file", lambda i=item.item_id: self._open_item_file(i))
+        open_file_btn.pack(fill=tk.X, pady=(0, 6))
+        open_folder_btn = self._small_row_button(right, "Open folder", lambda i=item.item_id: self._open_item_folder(i))
+        open_folder_btn.pack(fill=tk.X, pady=(0, 6))
+        remove_btn = self._small_row_button(right, "Remove", lambda i=item.item_id: self._remove_item(i))
+        remove_btn.pack(fill=tk.X)
+
+        pbar = ttk.Progressbar(
+            row,
+            orient="horizontal",
+            mode="determinate",
+            maximum=100,
+            style="Horizontal.TProgressbar",
+        )
+        pbar.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(8, 0))
         pbar["value"] = 0
-
-        action_row = tk.Frame(row, bg=t.surface)
-        action_row.pack(fill=tk.X, pady=(6, 0))
-        open_file_btn = tk.Button(
-            action_row,
-            text="Open file",
-            font=FONT_SMALL,
-            bg=t.surface_alt,
-            fg=t.text,
-            activebackground=t.border,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=4,
-            cursor="hand2",
-            command=lambda i=item.item_id: self._open_item_file(i),
-        )
-        open_file_btn.pack(side=tk.LEFT, padx=(0, 6))
-        open_folder_btn = tk.Button(
-            action_row,
-            text="Open folder",
-            font=FONT_SMALL,
-            bg=t.surface_alt,
-            fg=t.text,
-            activebackground=t.border,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=8,
-            pady=4,
-            cursor="hand2",
-            command=lambda i=item.item_id: self._open_item_folder(i),
-        )
-        open_folder_btn.pack(side=tk.LEFT)
 
         item.widgets = {
             "row": row,
             "title": title,
+            "meta": meta,
             "status": status,
             "pbar": pbar,
             "pause_btn": pause_btn,
@@ -979,6 +1200,8 @@ class MainView(tk.Frame):
             "remove_btn": remove_btn,
             "open_file_btn": open_file_btn,
             "open_folder_btn": open_folder_btn,
+            "thumb_frame": thumb_frame,
+            "thumb_label": thumb_label,
         }
         self._refresh_queue_row_state(item)
 
@@ -988,20 +1211,17 @@ class MainView(tk.Frame):
             return
         is_active = self._active_item_id == item.item_id and item.status in {"downloading", "paused"}
         is_queued = item.status == "queued"
-        is_done = item.status in {"done", "completed_with_errors"}
-        # Pause: only active. Enabled regardless of platform; _toggle_pause handles
-        # unsupported platforms (engine.pause() returns False) and disables the button.
         self._set_button_enabled(w["pause_btn"], is_active)
-        w["pause_btn"].configure(text="Resume" if (is_active and self._paused) else "Pause")
-        # Cancel: only active
+        try:
+            w["pause_btn"].configure(text="Resume" if (is_active and self._paused) else "Pause")
+        except Exception:
+            pass
         self._set_button_enabled(w["cancel_btn"], is_active)
-        # Remove: not active
         self._set_button_enabled(w["remove_btn"], not is_active)
-        # Open file/folder: when we have a file (done) or at least folder
         has_file = bool(item.files)
         self._set_button_enabled(w["open_file_btn"], has_file)
         self._set_button_enabled(w["open_folder_btn"], True)
-        # Status color
+
         t = self.theme
         color = t.text_dim
         if item.status == "downloading" or item.status == "paused":
@@ -1012,20 +1232,134 @@ class MainView(tk.Frame):
             color = t.warning
         elif item.status in {"failed", "cancelled"}:
             color = t.danger
+
+        display_text = item.status_text
+        if item.status in {"downloading", "paused"} and (
+            item.percent is not None or item.speed or item.eta
+        ):
+            display_text = self._progress_text(item)
+        elif item.status == "done" and item.files:
+            display_text = Path(item.files[0]).name
+
         try:
-            w["status"].configure(text=item.status_text, fg=color)
+            w["status"].configure(text=display_text, fg=color)
         except Exception:
             pass
-        # progress bar visibility: keep visible but reset when queued
+        try:
+            w["title"].configure(text=_shorten(item.title or item.url, 90))
+        except Exception:
+            pass
+        try:
+            meta_text = f"{item.added_at:%d %b %Y %H:%M} · {item.quality} · {item.container.upper()}"
+            if item.files:
+                first = Path(item.files[0])
+                if first.exists():
+                    size_text = _format_size(first.stat().st_size)
+                    if size_text:
+                        meta_text = f"{meta_text} · {size_text}"
+            w["meta"].configure(text=meta_text)
+        except Exception:
+            pass
         try:
             if is_queued:
                 w["pbar"]["value"] = 0
+            elif item.percent is not None and item.status in {"downloading", "paused"}:
+                w["pbar"]["value"] = max(0.0, min(100.0, float(item.percent)))
         except Exception:
             pass
 
     def _refresh_all_queue_rows(self) -> None:
         for item in self._items:
             self._refresh_queue_row_state(item)
+
+    # ------------------------------------------------------------------
+    # Meta fetch (title + thumbnail) on enqueue, worker thread
+    # ------------------------------------------------------------------
+    def _start_meta_fetch(self, item: QueueItem) -> None:
+        url = item.url
+        item_id = item.item_id
+
+        def worker() -> None:
+            title: str | None = None
+            png_path: str | None = None
+            try:
+                cmd = ytdlp_command()
+                if cmd:
+                    key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+                    tdir = thumbs_dir()
+                    outtmpl = str(tdir / f"{key}.%(ext)s")
+                    args = [
+                        *cmd,
+                        "--skip-download",
+                        "--no-playlist",
+                        "--write-thumbnail",
+                        "--no-progress",
+                        "-o",
+                        outtmpl,
+                        "--print",
+                        "%(title)s",
+                        "--",
+                        url,
+                    ]
+                    result = subprocess.run(
+                        args,
+                        capture_output=True,
+                        text=True,
+                        timeout=90,
+                        **subprocess_no_window(),
+                    )
+                    for line in (result.stdout or "").splitlines():
+                        cleaned = line.strip()
+                        if cleaned and not cleaned.startswith("[") and "ERROR" not in cleaned:
+                            title = cleaned
+                            break
+                    candidates = [p for p in tdir.glob(key + ".*") if p.is_file()]
+                    src = None
+                    pngs = [p for p in candidates if p.suffix.lower() == ".png"]
+                    if pngs:
+                        src = sorted(pngs)[0]
+                    elif candidates:
+                        src = sorted(candidates)[0]
+                    if src is not None:
+                        if src.suffix.lower() == ".png":
+                            png_path = str(src)
+                        else:
+                            ff = find_ffmpeg()
+                            if ff:
+                                dst = tdir / (key + ".png")
+                                subprocess.run(
+                                    [str(ff), "-y", "-i", str(src), "-vf", "scale=240:-1", str(dst)],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=30,
+                                    **subprocess_no_window(),
+                                )
+                                if dst.exists():
+                                    png_path = str(dst)
+            except Exception:
+                pass
+            try:
+                self.ui_queue.put(("meta", item_id, title, png_path))
+            except Exception:
+                pass
+
+        try:
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception:
+            pass
+
+    def _handle_meta(self, item_id: int, title: Any, png_path: Any) -> None:
+        item = self._item_by_id.get(item_id)
+        if not item:
+            return
+        if title:
+            item.title = str(title)
+        if png_path:
+            item.thumb_path = str(png_path)
+            thumb_label = item.widgets.get("thumb_label")
+            if thumb_label is not None:
+                self._load_thumb_into_label(str(png_path), thumb_label)
+        self._refresh_queue_row_state(item)
 
     # ------------------------------------------------------------------
     # Queue item actions
@@ -1079,7 +1413,11 @@ class MainView(tk.Frame):
             if ok:
                 self._paused = True
                 item.status = "paused"
-                item.status_text = "Paused"
+                item.status_text = (
+                    self._progress_text(item, paused=True)
+                    if (item.percent is not None or item.speed or item.eta)
+                    else "Paused"
+                )
                 self._log("Download paused.")
                 self._set_status("Paused", _shorten(item.url, 80), warn=True)
             else:
@@ -1097,7 +1435,11 @@ class MainView(tk.Frame):
             if ok:
                 self._paused = False
                 item.status = "downloading"
-                item.status_text = "Downloading…"
+                item.status_text = (
+                    self._progress_text(item, paused=False)
+                    if (item.percent is not None or item.speed or item.eta)
+                    else "Downloading…"
+                )
                 self._log("Download resumed.")
                 self._set_status("Downloading…", _shorten(item.url, 80))
             else:
@@ -1148,14 +1490,11 @@ class MainView(tk.Frame):
         if next_item is None:
             self._set_button_enabled(self.stop_button, False)
             self._set_view_switch_actions_enabled(True)
-            # No more work.
             if self._stop_all:
                 self._set_status("Stopped", "Remaining queued items were left in the queue.")
             else:
-                # Keep last status if it was a terminal state; otherwise Ready.
                 if any(i.status in {"downloading", "paused"} for i in self._items):
                     return
-                # If we have any completed items, summarize.
                 done_clean = sum(1 for i in self._items if i.status == "done")
                 with_errors = sum(1 for i in self._items if i.status == "completed_with_errors")
                 done = done_clean + with_errors
@@ -1196,16 +1535,19 @@ class MainView(tk.Frame):
         item.files = []
         item.errors = []
         item.result = None
+        item.percent = None
+        item.speed = ""
+        item.eta = ""
         self._refresh_queue_row_state(item)
         self._refresh_all_queue_rows()
         self._set_button_enabled(self.stop_button, True)
         self._set_view_switch_actions_enabled(False)
+        self._sync_sidebar_guards()
         self._set_status("Downloading…", _shorten(item.url, 80))
         self._log(f"Starting download: {item.url}")
 
         ytdlp_cmd = ytdlp_command()
         if ytdlp_cmd is None:
-            # Fail the item without calling the engine.
             self._log("yt-dlp was not found. Open Setup tools to install it.")
             item.status = "failed"
             item.status_text = "Failed — yt-dlp not found. Run Setup tools."
@@ -1233,7 +1575,6 @@ class MainView(tk.Frame):
         )
 
         def on_event(event: Event) -> None:
-            # Worker thread: enqueue only.
             try:
                 self.ui_queue.put(("event", item.item_id, event))
             except Exception:
@@ -1246,7 +1587,6 @@ class MainView(tk.Frame):
             try:
                 result = engine.download(req, item.cancel_event)
             except Exception as exc:
-                # Engine is not expected to raise, but keep UI consistent.
                 try:
                     self.ui_queue.put(("worker_error", item.item_id, str(exc)))
                 except Exception:
@@ -1273,10 +1613,13 @@ class MainView(tk.Frame):
                     break
                 self._handle_ui_message(msg)
         except Exception:
-            # Never let polling errors kill the UI loop.
             pass
         finally:
             if not self._destroyed:
+                try:
+                    self._sync_sidebar_guards()
+                except Exception:
+                    pass
                 try:
                     self._poll_job = self.after(40, self._poll_ui_queue)
                 except Exception:
@@ -1301,44 +1644,39 @@ class MainView(tk.Frame):
             _, item_id, result = msg
             self._handle_item_done(item_id, result)
             return
+        if kind == "meta":
+            item_id = msg[1] if len(msg) > 1 else None
+            title = msg[2] if len(msg) > 2 else None
+            png_path = msg[3] if len(msg) > 3 else None
+            self._handle_meta(item_id, title, png_path)
+            return
 
     def _handle_engine_event(self, item_id: int, event: Event) -> None:
         item = self._item_by_id.get(item_id)
         if not item:
             return
-        # Only mutate UI for known item.
         if event.type == "progress":
-            pct = event.percent
-            if pct is None:
-                pct_display = ""
-            else:
+            item.speed = event.speed or ""
+            item.eta = event.eta or ""
+            pct_val = None
+            if event.percent is not None:
                 try:
-                    pct_val = max(0.0, min(100.0, float(pct)))
+                    pct_val = max(0.0, min(100.0, float(event.percent)))
                 except Exception:
                     pct_val = 0.0
-                pct_display = f"{pct_val:.1f}%"
+                item.percent = pct_val
                 try:
                     item.widgets["pbar"]["value"] = pct_val
                 except Exception:
                     pass
-            parts = ["Downloading"]
-            if pct_display:
-                parts[0] = f"Downloading {pct_display}"
-            if event.speed:
-                parts.append(event.speed)
-            if event.eta:
-                parts.append(f"ETA {event.eta}")
-            if event.filename:
-                parts.append(_shorten(event.filename, 40))
             item.status = "paused" if self._paused and self._active_item_id == item_id else "downloading"
-            item.status_text = " · ".join(parts)
-            if item.status == "paused":
-                item.status_text = "Paused · " + item.status_text.replace("Downloading", "Download", 1)
+            if item.percent is not None or item.speed or item.eta:
+                item.status_text = self._progress_text(item, paused=item.status == "paused")
+            else:
+                item.status_text = "Paused" if item.status == "paused" else "Downloading…"
             self._refresh_queue_row_state(item)
-            # Keep overall status in sync.
             if self._active_item_id == item_id and not self._paused:
-                detail = item.status_text
-                self._set_status("Downloading…", detail)
+                self._set_status("Downloading…", item.status_text)
             return
 
         if event.type == "log":
@@ -1350,7 +1688,6 @@ class MainView(tk.Frame):
             msg = event.message or "Download error"
             item.errors.append(msg)
             self._log(msg)
-            # Do not mark failed here; final result decides.
             return
 
         if event.type == "file_finished":
@@ -1358,12 +1695,11 @@ class MainView(tk.Frame):
                 item.files.append(event.filepath)
                 name = event.filename or Path(event.filepath).name
                 self._log(f"File finished: {name}")
-                item.status_text = f"File ready: {_shorten(name, 60)}"
+                item.status_text = name
                 self._refresh_queue_row_state(item)
             return
 
         if event.type == "finished":
-            # Final result message handled in done handler; log for visibility.
             if event.message:
                 self._log(event.message)
             return
@@ -1372,10 +1708,9 @@ class MainView(tk.Frame):
         item = self._item_by_id.get(item_id)
         if not item:
             return
-        # Synthesize a failed result-like outcome.
         item.errors.append(error)
         item.status = "failed"
-        item.status_text = f"Failed — {_shorten(error, 90)}"
+        item.status_text = _shorten(error, 120)
         self._log(f"Download failed: {error}")
         self._active_item_id = None
         self._active_engine = None
@@ -1390,7 +1725,6 @@ class MainView(tk.Frame):
     def _handle_item_done(self, item_id: int, result: Any) -> None:
         item = self._item_by_id.get(item_id)
         if not item:
-            # Still clear active state if it matches.
             if self._active_item_id == item_id:
                 self._active_item_id = None
                 self._active_engine = None
@@ -1398,7 +1732,6 @@ class MainView(tk.Frame):
             return
 
         item.result = result
-        # Collect files/errors from result (authoritative).
         try:
             result_files = list(getattr(result, "files", []) or [])
         except Exception:
@@ -1408,8 +1741,8 @@ class MainView(tk.Frame):
         except Exception:
             result_errors = []
 
-        if result_files:
-            item.files = result_files
+        # Result files are authoritative (resolved actual paths).
+        item.files = result_files
         for err in result_errors:
             if err and err not in item.errors:
                 item.errors.append(err)
@@ -1418,26 +1751,22 @@ class MainView(tk.Frame):
             getattr(result, "returncode", None) is None and not getattr(result, "ok", False) and item.cancel_event.is_set()
         )
 
-        # Determine outcome strictly from DownloadResult.ok + counts.
         ok = bool(getattr(result, "ok", False))
         succeeded = int(getattr(result, "succeeded", 0) or 0)
-        failed = int(getattr(result, "failed", 0) or 0)
 
         if cancelled and not ok:
             item.status = "cancelled"
-            item.status_text = "Cancelled"
+            first_err = item.errors[0] if item.errors else "Cancelled"
+            item.status_text = _shorten(first_err, 120) or "Cancelled"
             self._set_status("Cancelled", _shorten(item.url, 80), warn=True)
         elif ok:
             item.status = "done"
             if succeeded == 1 and item.files:
-                name = Path(item.files[0]).name
-                item.status_text = f"Done — { _shorten(name, 70) }"
+                item.status_text = Path(item.files[0]).name
             else:
                 item.status_text = f"Done — {succeeded} file(s) downloaded"
             self._set_status("Done", item.status_text, success=True)
-            # Record history per file.
             self._record_history_for_item(item, status="completed")
-            # Open after single-file success.
             if self.open_after_var.get() and succeeded == 1 and item.files:
                 try:
                     open_path(item.files[0])
@@ -1452,7 +1781,7 @@ class MainView(tk.Frame):
         else:
             item.status = "failed"
             first_err = item.errors[0] if item.errors else "Download failed"
-            item.status_text = f"Failed — {_shorten(first_err, 90)}"
+            item.status_text = _shorten(first_err, 120)
             self._set_status("Failed", _shorten(first_err, 100), error=True)
 
         try:
@@ -1460,7 +1789,6 @@ class MainView(tk.Frame):
         except Exception:
             pass
 
-        # Clear active state.
         was_active = self._active_item_id == item_id
         if was_active:
             self._active_item_id = None
@@ -1472,15 +1800,12 @@ class MainView(tk.Frame):
         self._refresh_queue_row_state(item)
         self._refresh_all_queue_rows()
 
-        # Auto-start next unless stop_all was requested.
         if was_active and not self._stop_all:
             self._start_next_queued()
         elif was_active and self._stop_all:
-            # Leave remaining queued items as queued.
             self._set_status("Stopped", "Current download stopped. Remaining items are still queued.", warn=True)
 
     def _record_history_for_item(self, item: QueueItem, *, status: str) -> None:
-        # Add one history entry per downloaded file.
         for path_str in item.files:
             try:
                 p = Path(path_str)
@@ -1495,6 +1820,7 @@ class MainView(tk.Frame):
                 "status": status,
                 "size_bytes": size_bytes,
                 "downloaded_at": _utc_now_iso(),
+                "thumb_path": item.thumb_path or "",
             }
             try:
                 add_history(entry)
@@ -1503,12 +1829,13 @@ class MainView(tk.Frame):
         self._refresh_history_tree()
 
     # ------------------------------------------------------------------
-    # History
+    # History page
     # ------------------------------------------------------------------
-    def _build_history_section(self, parent: tk.Misc) -> None:
+    def _build_history_page(self, parent: tk.Misc) -> None:
         t = self.theme
+
         header = tk.Frame(parent, bg=t.bg)
-        header.pack(fill=tk.X, pady=(0, 8))
+        header.pack(fill=tk.X, padx=20, pady=(16, 8))
         section_title(header, "History", t).pack(side=tk.LEFT)
         self.clear_history_btn = tk.Button(
             header,
@@ -1527,90 +1854,149 @@ class MainView(tk.Frame):
         )
         self.clear_history_btn.pack(side=tk.RIGHT)
 
-        card = tk.Frame(parent, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=10, pady=10)
-        card.pack(fill=tk.BOTH, expand=False, pady=(0, 14))
-
-        tree_frame = tk.Frame(card, bg=t.surface)
-        tree_frame.pack(fill=tk.BOTH, expand=True)
-        columns = ("date", "title", "quality", "status")
-        self.history_tree = ttk.Treeview(tree_frame, columns=columns, show="headings", height=5)
-        self.history_tree.heading("date", text="Date")
-        self.history_tree.heading("title", text="Title")
-        self.history_tree.heading("quality", text="Quality")
-        self.history_tree.heading("status", text="Status")
-        self.history_tree.column("date", width=90, anchor="w", stretch=False)
-        self.history_tree.column("title", width=320, minwidth=140, anchor="w", stretch=True)
-        self.history_tree.column("quality", width=70, anchor="w", stretch=False)
-        self.history_tree.column("status", width=130, anchor="w", stretch=False)
-        self.history_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=self.history_tree.yview)
-        tree_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self.history_tree.configure(yscrollcommand=tree_scroll.set)
-        self.history_tree.bind("<Double-1>", self._on_history_double_click, add="+")
-
-        btn_row = tk.Frame(card, bg=t.surface)
-        btn_row.pack(fill=tk.X, pady=(8, 0))
-        secondary_button(btn_row, "Open file", self._open_selected_history_file, t).pack(side=tk.LEFT, padx=(0, 8))
-        secondary_button(btn_row, "Open folder", self._open_selected_history_folder, t).pack(side=tk.LEFT)
-
         self.history_message_var = tk.StringVar(value="")
         tk.Label(
-            card,
+            parent,
             textvariable=self.history_message_var,
             font=FONT_SMALL,
-            bg=t.surface,
+            bg=t.bg,
             fg=t.danger,
             anchor="w",
             justify="left",
-        ).pack(fill=tk.X, pady=(6, 0))
+        ).pack(fill=tk.X, padx=20, pady=(0, 6))
+
+        scroll_outer = tk.Frame(parent, bg=t.bg)
+        scroll_outer.pack(fill=tk.BOTH, expand=True, padx=20, pady=(0, 20))
+
+        self._history_canvas = tk.Canvas(scroll_outer, bg=t.bg, highlightthickness=0, bd=0)
+        self._history_scrollbar = ttk.Scrollbar(scroll_outer, orient="vertical", command=self._history_canvas.yview)
+        self._history_canvas.configure(yscrollcommand=self._history_scrollbar.set)
+        self._history_scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._history_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        self._history_inner = tk.Frame(self._history_canvas, bg=t.bg)
+        self._history_page_window = self._history_canvas.create_window(
+            (0, 0), window=self._history_inner, anchor="nw"
+        )
+        self._history_inner.bind("<Configure>", self._on_history_page_configure)
+        self._history_canvas.bind("<Configure>", self._on_history_canvas_configure)
+
+        self.history_rows_frame = tk.Frame(self._history_inner, bg=t.bg)
+        self.history_rows_frame.pack(fill=tk.X)
+        self.history_empty_label = tk.Label(
+            self.history_rows_frame,
+            text="No downloads yet.",
+            font=FONT_BODY,
+            bg=t.bg,
+            fg=t.text_dim,
+            anchor="w",
+            justify="left",
+        )
+        self.history_empty_label.pack(fill=tk.X, anchor="w")
+
+    def _history_date_text(self, entry: dict[str, Any]) -> str:
+        raw = str(entry.get("downloaded_at", "") or "")
+        if not raw:
+            return ""
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            return dt.strftime("%d %b %Y %H:%M")
+        except Exception:
+            return raw[:16].replace("T", " ")
 
     def _refresh_history_tree(self) -> None:
-        if not hasattr(self, "history_tree"):
+        rows_frame = getattr(self, "history_rows_frame", None)
+        if rows_frame is None:
             return
         try:
-            for row in self.history_tree.get_children():
-                self.history_tree.delete(row)
+            for child in list(rows_frame.winfo_children()):
+                if child is not getattr(self, "history_empty_label", None):
+                    try:
+                        child.destroy()
+                    except Exception:
+                        pass
         except Exception:
             return
         try:
             items = load_history()
         except Exception:
             items = []
-        for entry in items:
-            if not isinstance(entry, dict):
-                continue
-            downloaded_at = str(entry.get("downloaded_at", ""))
-            date_text = downloaded_at[:10] if downloaded_at else ""
-            title = str(entry.get("title", "")) or "(unknown)"
-            quality = str(entry.get("quality", ""))
-            status = str(entry.get("status", ""))
-            filepath = str(entry.get("filepath", ""))
-            # iid uses index-like unique value; store filepath in values by lookup map.
-            iid = self.history_tree.insert("", tk.END, values=(date_text, title, quality, status))
-            # stash filepath on the item via a side map
-            if not hasattr(self, "_history_paths"):
-                self._history_paths = {}
-            self._history_paths[iid] = {"filepath": filepath, "entry": entry}
-
-    def _selected_history_entry(self) -> dict[str, Any] | None:
-        try:
-            sel = self.history_tree.selection()
-        except Exception:
-            return None
-        if not sel:
-            return None
-        iid = sel[0]
-        data = getattr(self, "_history_paths", {}).get(iid)
-        if not data:
-            return None
-        return data
-
-    def _open_selected_history_file(self) -> None:
-        data = self._selected_history_entry()
-        if not data:
-            self.history_message_var.set("Select a history item first.")
+        entries = [e for e in items if isinstance(e, dict)]
+        empty_label = getattr(self, "history_empty_label", None)
+        if not entries:
+            if empty_label is not None:
+                try:
+                    if not empty_label.winfo_ismapped():
+                        empty_label.pack(fill=tk.X, anchor="w")
+                except Exception:
+                    pass
             return
-        path = str(data.get("filepath", ""))
+        if empty_label is not None:
+            try:
+                empty_label.pack_forget()
+            except Exception:
+                pass
+        for entry in entries:
+            self._build_history_row(entry)
+
+    def _build_history_row(self, entry: dict[str, Any]) -> None:
+        t = self.theme
+        filepath = str(entry.get("filepath", "") or "")
+        title_text = str(entry.get("title", "") or "") or (Path(filepath).stem if filepath else "") or "(unknown)"
+        date_text = self._history_date_text(entry)
+        quality = str(entry.get("quality", "") or "")
+        status = str(entry.get("status", "") or "")
+        try:
+            size_bytes = int(entry.get("size_bytes", 0) or 0)
+        except Exception:
+            size_bytes = 0
+        meta_text = f"{date_text} · {quality} · {status} · {size_bytes / 1024 / 1024:.1f} MB"
+
+        row = tk.Frame(self.history_rows_frame, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=10, pady=8)
+        row.pack(fill=tk.X, pady=(0, 8))
+        row.columnconfigure(1, weight=1)
+        row.columnconfigure(2, minsize=96)
+
+        thumb_frame, thumb_label = self._make_thumb_widgets(row)
+        thumb_frame.grid(row=0, column=0, sticky="nw")
+        thumb_path = str(entry.get("thumb_path", "") or "")
+        if thumb_path and Path(thumb_path).exists():
+            self._load_thumb_into_label(thumb_path, thumb_label)
+
+        middle = tk.Frame(row, bg=t.surface)
+        middle.grid(row=0, column=1, sticky="ew", padx=(12, 8))
+        hist_title = tk.Label(
+            middle,
+            text=_shorten(title_text, 90),
+            font=FONT_BODY_BOLD,
+            bg=t.surface,
+            fg=t.text,
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        )
+        hist_title.pack(fill=tk.X, anchor="w")
+        self._bind_wraplength(hist_title)
+        hist_meta = tk.Label(
+            middle,
+            text=meta_text,
+            font=FONT_SMALL,
+            bg=t.surface,
+            fg=t.text_dim,
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        )
+        hist_meta.pack(fill=tk.X, pady=(2, 0))
+        self._bind_wraplength(hist_meta)
+
+        right = tk.Frame(row, bg=t.surface, width=96)
+        right.grid(row=0, column=2, sticky="new")
+        self._small_row_button(right, "Open file", lambda e=dict(entry): self._open_history_entry_file(e)).pack(fill=tk.X, pady=(0, 6))
+        self._small_row_button(right, "Open folder", lambda e=dict(entry): self._open_history_entry_folder(e)).pack(fill=tk.X)
+
+    def _open_history_entry_file(self, entry: dict[str, Any]) -> None:
+        path = str(entry.get("filepath", "") or "")
         if not path or not os.path.exists(path):
             self.history_message_var.set(f"File no longer exists: {path}")
             return
@@ -1620,12 +2006,8 @@ class MainView(tk.Frame):
         except Exception as exc:
             self.history_message_var.set(f"Could not open file: {exc}")
 
-    def _open_selected_history_folder(self) -> None:
-        data = self._selected_history_entry()
-        if not data:
-            self.history_message_var.set("Select a history item first.")
-            return
-        path = str(data.get("filepath", ""))
+    def _open_history_entry_folder(self, entry: dict[str, Any]) -> None:
+        path = str(entry.get("filepath", "") or "")
         folder = str(Path(path).parent) if path else ""
         if not folder or not os.path.exists(folder):
             self.history_message_var.set(f"Folder no longer exists: {folder}")
@@ -1636,14 +2018,10 @@ class MainView(tk.Frame):
         except Exception as exc:
             self.history_message_var.set(f"Could not open folder: {exc}")
 
-    def _on_history_double_click(self, _event: tk.Event | None = None) -> None:
-        self._open_selected_history_file()
-
     def _on_clear_history(self) -> None:
         if not self._clear_history_armed:
             self._clear_history_armed = True
             self.clear_history_btn.configure(text="Click again to confirm", fg=self.theme.danger)
-            # Disarm after 3 seconds.
             if self._clear_history_arm_job is not None:
                 try:
                     self.after_cancel(self._clear_history_arm_job)
@@ -1656,7 +2034,6 @@ class MainView(tk.Frame):
             clear_history()
         except Exception:
             pass
-        self._history_paths = {}
         self._refresh_history_tree()
         self.history_message_var.set("History cleared.")
         self._log("History cleared.")
@@ -1670,103 +2047,141 @@ class MainView(tk.Frame):
         self._clear_history_arm_job = None
 
     # ------------------------------------------------------------------
-    # Log drawer
+    # Logs popup
     # ------------------------------------------------------------------
-    def _build_log_section(self, parent: tk.Misc) -> None:
-        t = self.theme
-        header = tk.Frame(parent, bg=t.bg)
-        header.pack(fill=tk.X, pady=(0, 8))
-        section_title(header, "Log", t).pack(side=tk.LEFT)
-        self.log_toggle_btn = tk.Button(
-            header,
-            text="Hide",
-            font=FONT_SMALL,
-            bg=t.bg,
-            fg=t.text_dim,
-            activebackground=t.bg,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=4,
-            pady=2,
-            cursor="hand2",
-            command=self._toggle_log,
-        )
-        self.log_toggle_btn.pack(side=tk.RIGHT)
-        self.log_clear_btn = tk.Button(
-            header,
-            text="Clear",
-            font=FONT_SMALL,
-            bg=t.bg,
-            fg=t.text_dim,
-            activebackground=t.bg,
-            activeforeground=t.text,
-            relief="flat",
-            bd=0,
-            padx=4,
-            pady=2,
-            cursor="hand2",
-            command=self._clear_log,
-        )
-        self.log_clear_btn.pack(side=tk.RIGHT, padx=(0, 8))
+    def _open_logs(self) -> None:
+        existing = self._logs_popup
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    try:
+                        existing.focus_set()
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                pass
+            self._logs_popup = None
+            self._logs_text = None
 
-        self.log_card = tk.Frame(parent, bg=t.surface, highlightthickness=1, highlightbackground=t.border, padx=8, pady=8)
-        self.log_card.pack(fill=tk.BOTH, expand=False, pady=(0, 8))
-        self.log_text = tk.Text(
-            self.log_card,
-            height=8,
+        t = self.theme
+        popup = tk.Toplevel(self)
+        popup.title("Logs")
+        try:
+            popup.configure(bg=t.bg)
+        except Exception:
+            pass
+        # 680x440 centered over the root window, guarded.
+        try:
+            root = self.winfo_toplevel()
+            x = max(0, root.winfo_rootx() + (root.winfo_width() - 680) // 2)
+            y = max(0, root.winfo_rooty() + (root.winfo_height() - 440) // 2)
+            popup.geometry(f"680x440+{x}+{y}")
+        except Exception:
+            try:
+                popup.geometry("680x440")
+            except Exception:
+                pass
+
+        scrollbar = ttk.Scrollbar(popup, orient="vertical")
+        text = tk.Text(
+            popup,
             font=FONT_MONO,
             bg=t.surface_alt,
             fg=t.text,
-            insertbackground=t.text,
+            insertbackground=t.accent,
+            selectbackground=t.accent,
+            selectforeground=t.on_accent,
             relief="flat",
             bd=0,
+            highlightthickness=0,
             wrap="word",
-            state=tk.DISABLED,
+            padx=8,
+            pady=6,
+            state="disabled",
         )
-        self.log_text.pack(fill=tk.BOTH, expand=True)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 12), pady=(12, 6))
+        scrollbar.configure(command=text.yview)
+        text.configure(yscrollcommand=scrollbar.set)
+        text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(12, 6), pady=(12, 6))
 
-    def _toggle_log(self) -> None:
-        if self._log_visible:
-            try:
-                self.log_card.pack_forget()
-            except Exception:
-                pass
-            self._log_visible = False
-            self.log_toggle_btn.configure(text="Show")
-        else:
-            try:
-                self.log_card.pack(fill=tk.BOTH, expand=False, pady=(0, 8))
-            except Exception:
-                pass
-            self._log_visible = True
-            self.log_toggle_btn.configure(text="Hide")
+        bottom = tk.Frame(popup, bg=t.bg)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=12, pady=(6, 12))
+        primary_button(bottom, "Close", self._close_logs, t).pack(side=tk.RIGHT)
 
-    def _clear_log(self) -> None:
+        self._logs_popup = popup
+        self._logs_text = text
+        popup.protocol("WM_DELETE_WINDOW", self._close_logs)
+        popup.bind("<Destroy>", self._on_logs_popup_destroy)
+
+        # Populate from the source-of-truth line list.
         try:
-            self.log_text.configure(state=tk.NORMAL)
-            self.log_text.delete("1.0", tk.END)
-            self.log_text.configure(state=tk.DISABLED)
-            self._log_line_count = 0
+            text.configure(state="normal")
+            try:
+                text.delete("1.0", tk.END)
+                for line in self._log_lines:
+                    text.insert(tk.END, line + "\n")
+                text.see(tk.END)
+            finally:
+                if self._logs_text is text and not self._destroyed:
+                    try:
+                        text.configure(state="disabled")
+                    except Exception:
+                        pass
         except Exception:
             pass
+        try:
+            popup.lift()
+            popup.focus_set()
+        except Exception:
+            pass
+
+    def _on_logs_popup_destroy(self, event=None) -> None:
+        if event is not None and getattr(event, "widget", None) is not self._logs_popup:
+            return
+        self._logs_popup = None
+        self._logs_text = None
+
+    def _close_logs(self) -> None:
+        popup = self._logs_popup
+        self._logs_popup = None
+        self._logs_text = None
+        if popup is not None:
+            try:
+                popup.destroy()
+            except Exception:
+                pass
 
     def _log(self, message: str) -> None:
         if not message:
             return
-        # Append on UI thread only; this method is called from UI handlers.
+        text_line = message.rstrip()
+        self._log_lines.append(text_line)
+        if len(self._log_lines) > self._log_max_lines:
+            del self._log_lines[: len(self._log_lines) - self._log_max_lines]
+        self._log_line_count = len(self._log_lines)
+
+        text = self._logs_text
+        if text is None:
+            return
         try:
-            self.log_text.configure(state=tk.NORMAL)
-            self.log_text.insert(tk.END, message.rstrip() + "\n")
-            self._log_line_count += 1
-            # Trim oldest lines if needed.
-            if self._log_line_count > self._log_max_lines:
-                extra = self._log_line_count - self._log_max_lines
-                # delete first `extra` lines
-                self.log_text.delete("1.0", f"{extra + 1}.0")
-                self._log_line_count = self._log_max_lines
-            self.log_text.see(tk.END)
-            self.log_text.configure(state=tk.DISABLED)
+            if not text.winfo_exists():
+                self._logs_text = None
+                return
+        except Exception:
+            self._logs_text = None
+            return
+        try:
+            text.configure(state="normal")
+            try:
+                text.insert(tk.END, text_line + "\n")
+                text.see(tk.END)
+            finally:
+                try:
+                    text.configure(state="disabled")
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -1796,7 +2211,6 @@ class MainView(tk.Frame):
 
     def _handle_dep_result(self, payload: dict[str, Any]) -> None:
         if payload.get("error"):
-            # On error, show banner to be safe.
             self._show_dep_banner(True)
             self._log(f"Dependency check failed: {payload['error']}")
             return
@@ -1812,13 +2226,15 @@ class MainView(tk.Frame):
     # Lifecycle
     # ------------------------------------------------------------------
     def _on_destroy(self, event: tk.Event | None = None) -> None:
-        # Tkinter fires <Destroy> for child widgets too; only act on self.
         if event is not None and getattr(event, "widget", None) is not self:
             return
         if self._destroyed:
             return
         self._destroyed = True
-        # Cancel active download to avoid orphaned process.
+        try:
+            self._close_logs()
+        except Exception:
+            pass
         try:
             if self._active_item_id is not None:
                 item = self._item_by_id.get(self._active_item_id)
@@ -1831,7 +2247,6 @@ class MainView(tk.Frame):
                         pass
         except Exception:
             pass
-        # Cancel pending after jobs.
         try:
             if self._poll_job is not None:
                 self.after_cancel(self._poll_job)

@@ -5,9 +5,12 @@ import re
 import signal
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+from app_paths import subprocess_no_window
 
 ALLOWED_QUALITIES = {"best", "4320", "2160", "1440", "1080", "720", "480", "360"}
 PLACEHOLDER_URL = "Paste YouTube / playlist URL here..."
@@ -21,7 +24,10 @@ _PROGRESS_RE = re.compile(
     r"(?:ETA\s+(?P<eta>\S+))?"
 )
 _DEST_RE = re.compile(r"^\[download\]\s+Destination:\s+(?P<name>.+)$")
+_MERGER_RE = re.compile(r'^\[Merger\]\s+Merging formats into\s+"(?P<path>.+)"\s*$')
 _FILE_MARKER = "STREAMGET_FILE:"
+MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".flac", ".opus", ".avi", ".wmv", ".ts"}
+_COMPONENT_RE = re.compile(r"\.f\d{3,4}\.")
 
 
 def _strip_ansi(text: str) -> str:
@@ -37,6 +43,93 @@ def _to_bytes(size: float, unit: str) -> int:
         "TiB": 1024 ** 4,
     }
     return int(size * multipliers.get(unit, 1))
+
+
+def _is_tempish(path: Path) -> bool:
+    name = path.name
+    return name.endswith(".part") or name.endswith(".ytdl") or ".part-" in name or ".temp" in name
+
+
+def _is_component(path: Path) -> bool:
+    return bool(_COMPONENT_RE.search(path.name))
+
+
+def _resolve_marker(
+    marker: str,
+    save_dir: Path,
+    merger_candidates: list[str],
+    counted: set[str],
+    start_time: float,
+) -> str | None:
+    marker_path = Path(marker)
+    marker_stem = marker_path.stem
+
+    # 1. marker itself exists+is_file
+    if marker_path.exists() and marker_path.is_file():
+        return str(marker_path)
+
+    # 2. merger candidates: prefer same-stem as marker, else if exactly one candidate
+    valid_candidates: list[Path] = []
+    for cand in merger_candidates:
+        p = Path(cand)
+        if p.exists() and p.is_file() and not _is_tempish(p) and not _is_component(p):
+            valid_candidates.append(p)
+    same_stem = [p for p in valid_candidates if p.stem == marker_stem]
+    if same_stem:
+        # pick newest among same-stem
+        pick = max(same_stem, key=lambda p: p.stat().st_mtime)
+        return str(pick)
+    if len(valid_candidates) == 1:
+        return str(valid_candidates[0])
+
+    # 3. glob save_dir / f"{marker_stem}.*" excluding .part/.ytdl/.temp and components
+    globbed: list[Path] = []
+    if marker_stem:
+        for p in save_dir.glob(f"{marker_stem}.*"):
+            if not p.is_file() or _is_tempish(p) or _is_component(p):
+                continue
+            try:
+                if p.stat().st_size <= 0:
+                    continue
+            except Exception:
+                continue
+            globbed.append(p)
+    if globbed:
+        pick = max(globbed, key=lambda p: p.stat().st_mtime)
+        return str(pick)
+
+    # 4. scan save_dir iterdir: media ext, size>0, recent, not component, not counted
+    recents: list[Path] = []
+    try:
+        entries = list(save_dir.iterdir())
+    except Exception:
+        entries = []
+    for p in entries:
+        if not p.is_file():
+            continue
+        if p.suffix.lower() not in MEDIA_EXTS:
+            continue
+        if _is_tempish(p) or _is_component(p):
+            continue
+        try:
+            st = p.stat()
+        except Exception:
+            continue
+        if st.st_size <= 0:
+            continue
+        if st.st_mtime < (start_time - 2):
+            continue
+        sp = str(p)
+        if sp in counted:
+            continue
+        recents.append(p)
+    same_stem_recent = [p for p in recents if p.stem == marker_stem]
+    if same_stem_recent:
+        pick = max(same_stem_recent, key=lambda p: p.stat().st_mtime)
+        return str(pick)
+    if len(recents) == 1:
+        return str(recents[0])
+    return None
 
 
 @dataclass
@@ -166,6 +259,12 @@ def parse_progress_line(line: str) -> Event | None:
     if raw.startswith("ERROR:"):
         return Event(type="error", message=raw)
 
+    # Merger line (capture final merged path)
+    merger = _MERGER_RE.match(raw)
+    if merger:
+        path = merger.group("path").strip()
+        return Event(type="log", message=raw, filepath=path)
+
     # Destination (remembered by engine for progress filename context)
     dest = _DEST_RE.match(raw)
     if dest:
@@ -246,6 +345,10 @@ class DownloaderEngine:
         last_nonempty: str | None = None
         current_filename = ""
         returncode: int | None = None
+        merger_candidates: list[str] = []
+        unresolved_markers: list[str] = []
+        counted: set[str] = set()
+        start_time = time.time()
 
         def add_error(msg: str) -> None:
             nonlocal failed, last_error
@@ -282,6 +385,7 @@ class DownloaderEngine:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **subprocess_no_window(),
             )
         except Exception as e:
             msg = f"Failed to start downloader: {e}"
@@ -330,6 +434,8 @@ class DownloaderEngine:
                 if parsed.type == "log":
                     if parsed.filename:
                         current_filename = parsed.filename
+                    if parsed.filepath and clean.startswith("[Merger]"):
+                        merger_candidates.append(parsed.filepath)
                     self._emit(parsed)
                     continue
 
@@ -343,13 +449,16 @@ class DownloaderEngine:
                     path_str = parsed.filepath
                     p = Path(path_str)
                     if path_str and p.exists() and p.is_file():
-                        succeeded += 1
-                        files.append(str(p))
-                        self._emit(Event(type="file_finished", filepath=str(p), filename=p.name, message=clean))
+                        resolved = str(p)
+                        if resolved not in counted:
+                            counted.add(resolved)
+                            succeeded += 1
+                            files.append(resolved)
+                            self._emit(Event(type="file_finished", filepath=resolved, filename=p.name, message=clean))
+                        # if already counted, ignore duplicate marker
                     else:
-                        # marker path does not exist -> do NOT count; append error
-                        add_error(f"Reported file missing: {path_str}")
-                        self._emit(Event(type="error", message=f"Reported file missing: {path_str}"))
+                        # defer resolution until process finishes (merged files may replace components)
+                        unresolved_markers.append(path_str)
                     continue
 
                 if parsed.type == "error":
@@ -397,6 +506,22 @@ class DownloaderEngine:
         finally:
             with self._lock:
                 self._proc = None
+
+        # Resolve markers that pointed at pre-merge component files (or were missing for other reasons).
+        for marker in unresolved_markers:
+            resolved = _resolve_marker(marker, req.save_dir, merger_candidates, counted, start_time)
+            if resolved and resolved not in counted:
+                counted.add(resolved)
+                succeeded += 1
+                files.append(resolved)
+                p = Path(resolved)
+                self._emit(Event(type="file_finished", filepath=resolved, filename=p.name, message=f"Resolved: {marker} -> {resolved}"))
+            elif resolved and resolved in counted:
+                # duplicate of an already-counted file; ignore
+                pass
+            else:
+                add_error(f"Reported file missing: {marker}")
+                self._emit(Event(type="error", message=f"Reported file missing: {marker}"))
 
         if returncode != 0 and not errors:
             tail = last_nonempty[-500:] if last_nonempty else f"yt-dlp exited with code {returncode}"

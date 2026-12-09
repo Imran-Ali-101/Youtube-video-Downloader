@@ -91,6 +91,7 @@ class OnboardingView(tk.Frame):
         config: dict,
         on_finish: Callable[[], None],
         on_toggle_theme: Callable[[], None],
+        embedded: bool = False,
     ) -> None:
         super().__init__(master, bg=theme.bg)
         try:
@@ -102,6 +103,9 @@ class OnboardingView(tk.Frame):
         self.config = dict(config) if isinstance(config, dict) else {}
         self.on_finish = on_finish
         self.on_toggle_theme = on_toggle_theme
+        self.embedded = bool(embedded)
+        self.theme_button = None
+        self._theme_button = None
 
         self._queue: queue.Queue = queue.Queue()
         self._poll_job: str | None = None
@@ -137,6 +141,10 @@ class OnboardingView(tk.Frame):
         except Exception:
             pass
 
+    @property
+    def installing(self) -> bool:
+        return bool(self._installing)
+
     # ------------------------------------------------------------------
     # UI construction
     # ------------------------------------------------------------------
@@ -147,21 +155,23 @@ class OnboardingView(tk.Frame):
         self.rowconfigure(3, weight=1)
 
         # Header row: wordmark on the left, theme toggle on the right.
-        header = tk.Frame(self, bg=theme.bg)
-        header.grid(row=0, column=0, sticky="ew", padx=24, pady=(14, 8))
-        header.columnconfigure(0, weight=1)
-        tk.Label(
-            header,
-            text="StreamGet",
-            font=FONT_HEADING,
-            bg=theme.bg,
-            fg=theme.text,
-            anchor="w",
-        ).grid(row=0, column=0, sticky="w")
-        theme_label = "Light mode" if theme.name == "dark" else "Dark mode"
-        self.theme_button = secondary_button(header, theme_label, self.on_toggle_theme, theme)
-        self._theme_button = self.theme_button
-        self.theme_button.grid(row=0, column=1, sticky="e")
+        # Skipped when embedded (the sidebar/main window provides both).
+        if not self.embedded:
+            header = tk.Frame(self, bg=theme.bg)
+            header.grid(row=0, column=0, sticky="ew", padx=24, pady=(14, 8))
+            header.columnconfigure(0, weight=1)
+            tk.Label(
+                header,
+                text="StreamGet",
+                font=FONT_HEADING,
+                bg=theme.bg,
+                fg=theme.text,
+                anchor="w",
+            ).grid(row=0, column=0, sticky="w")
+            theme_label = "Light mode" if theme.name == "dark" else "Dark mode"
+            self.theme_button = secondary_button(header, theme_label, self.on_toggle_theme, theme)
+            self._theme_button = self.theme_button
+            self.theme_button.grid(row=0, column=1, sticky="e")
 
         # Title block.
         title_block = tk.Frame(self, bg=theme.bg)
@@ -282,6 +292,12 @@ class OnboardingView(tk.Frame):
             style="Ghost.TButton",
         )
         self._continue_anyway_button = self.continue_anyway_button
+        # Embedded (sidebar content column is narrower): give Continue anyway
+        # its own row so the primary row fits without clipping Continue.
+        if self.embedded:
+            self._anyway_grid = {"row": 1, "column": 0, "sticky": "w", "pady": (8, 0)}
+        else:
+            self._anyway_grid = {"row": 0, "column": 4, "sticky": "e", "padx": (0, 10)}
 
         self.continue_button = primary_button(buttons, "Continue", self._do_continue, theme)
         self._continue_button = self.continue_button
@@ -333,6 +349,11 @@ class OnboardingView(tk.Frame):
                 justify="left",
             )
             detail_label.grid(row=0, column=1, sticky="ew", padx=(8, 12))
+            if self.embedded:
+                detail_label.bind(
+                    "<Configure>",
+                    lambda event, lbl=detail_label: self._fit_wraplength(lbl, event),
+                )
 
             pill_label = tk.Label(
                 row,
@@ -341,7 +362,7 @@ class OnboardingView(tk.Frame):
                 bg=theme.surface_alt,
                 fg=theme.text_dim,
                 anchor="center",
-                width=14,
+                width=11 if self.embedded else 14,
                 padx=8,
                 pady=3,
             )
@@ -437,7 +458,9 @@ class OnboardingView(tk.Frame):
                     pill_label.configure(text="Unverified", fg=theme.warning)
                 else:
                     version = str(getattr(status, "version", "")).strip().splitlines()[0]
-                    detail_label.configure(text=_shorten_detail(version))
+                    detail_label.configure(
+                        text=_shorten_detail(version, limit=34 if self.embedded else 64)
+                    )
                     pill_label.configure(text="Ready", fg=theme.success)
             except Exception:
                 pass
@@ -466,7 +489,8 @@ class OnboardingView(tk.Frame):
         if self._destroyed:
             return
         try:
-            self.theme_button.configure(state="disabled" if self._installing else "normal")
+            if self.theme_button is not None:
+                self.theme_button.configure(state="disabled" if self._installing else "normal")
 
             self.download_button.configure(
                 text="Try again" if self._try_again else "Download missing tools",
@@ -499,7 +523,7 @@ class OnboardingView(tk.Frame):
                 )
             )
             if continue_anyway_visible and not self._continue_anyway_visible:
-                self.continue_anyway_button.grid(row=0, column=4, sticky="e", padx=(0, 10))
+                self.continue_anyway_button.grid(**self._anyway_grid)
                 self._continue_anyway_visible = True
             elif not continue_anyway_visible and self._continue_anyway_visible:
                 self.continue_anyway_button.grid_forget()

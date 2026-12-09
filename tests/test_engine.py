@@ -72,6 +72,46 @@ if mode == "marker_missing_file":
     print(f"STREAMGET_FILE:{dest}", flush=True)
     sys.exit(0)
 
+if mode == "merge_component":
+    # Simulate yt-dlp merge: components are created, then merged into final mp4, then components deleted.
+    stem = os.environ.get("FAKE_FILENAME", "video (1080p).mp4")
+    # treat provided filename as the final merged name
+    final = out_dir / stem
+    comp_video = out_dir / (final.stem + ".f248.webm")
+    comp_audio = out_dir / (final.stem + ".f140.m4a")
+    print(f"[download] Destination: {comp_video}", flush=True)
+    emit_progress("10.0%")
+    comp_video.write_bytes(b"fake video component")
+    print(f"[download] Destination: {comp_audio}", flush=True)
+    emit_progress("100.0%")
+    comp_audio.write_bytes(b"fake audio component")
+    # merger happens
+    print(f'[Merger] Merging formats into "{final}"', flush=True)
+    final.write_bytes(b"merged fake video content")
+    # components deleted by merger
+    try:
+        comp_video.unlink()
+    except Exception:
+        pass
+    try:
+        comp_audio.unlink()
+    except Exception:
+        pass
+    # stale marker points at a component path (pre-merge)
+    print(f"STREAMGET_FILE:{comp_video}", flush=True)
+    sys.exit(0)
+
+if mode == "wrong_ext":
+    # Marker points at .mp4 but actual file is .mkv (no merger line).
+    stem = os.environ.get("FAKE_FILENAME", "video (1080p).mp4")
+    final_mp4 = out_dir / stem
+    final_mkv = final_mp4.with_suffix(".mkv")
+    print(f"[download] Destination: {final_mkv}", flush=True)
+    emit_progress("100.0%")
+    final_mkv.write_bytes(b"fake mkv content")
+    print(f"STREAMGET_FILE:{final_mp4}", flush=True)
+    sys.exit(0)
+
 if mode == "slow_for_cancel":
     print(f"[download] Destination: {dest}", flush=True)
     # keep printing progress lines until killed
@@ -284,6 +324,52 @@ class TestDownloadRegression:
         # no success-claim from engine beyond accurate counts; finished message is informational
         finished = [e for e in events if e.type == "finished"][-1]
         assert "1" in finished.message
+
+    def test_merge_component_resolves_stale_marker(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "merge_component")
+        out_dir = req.save_dir
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        final = out_dir / "video (1080p).mp4"
+        assert result.ok is True
+        assert result.succeeded == 1
+        assert result.failed == 0
+        assert result.errors == []
+        assert result.files == [str(final)]
+        assert final.exists()
+        # stale component should not be present
+        assert not (out_dir / "video (1080p).f248.webm").exists()
+        assert not (out_dir / "video (1080p).f140.m4a").exists()
+
+    def test_wrong_ext_resolves_by_stem(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "wrong_ext")
+        out_dir = req.save_dir
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is True
+        assert result.succeeded == 1
+        assert result.failed == 0
+        assert len(result.files) == 1
+        assert result.files[0].endswith(".mkv")
+        assert Path(result.files[0]).exists()
+
+    def test_subprocess_no_window_platform(self, monkeypatch):
+        import app_paths
+
+        # simulate Windows: should return creationflags
+        monkeypatch.setattr(sys, "platform", "win32")
+        flags = app_paths.subprocess_no_window()
+        assert flags == {"creationflags": 0x08000000}
+
+        # simulate Linux: should return empty dict
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert app_paths.subprocess_no_window() == {}
 
     def test_error_exit1_no_file_is_failure(self, tmp_path: Path):
         fake = write_fake(tmp_path)

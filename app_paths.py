@@ -4,10 +4,11 @@ import json
 import os
 import platform
 import subprocess
+import sys
 from pathlib import Path
 
 APP_NAME = "StreamGet"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 HISTORY_LIMIT = 200
 
 DEFAULT_CONFIG = {
@@ -139,3 +140,17 @@ def open_path(path: str | Path) -> None:
             subprocess.run(["xdg-open", path_str], check=True)
     except Exception as exc:
         raise RuntimeError(str(exc))
+
+
+def subprocess_no_window() -> dict:
+    """Kwargs for subprocess calls so no console window flashes on Windows."""
+    if sys.platform.startswith("win"):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0x08000000
+        return {"creationflags": flags}
+    return {}
+
+
+def thumbs_dir() -> Path:
+    result = app_data_dir() / "thumbs"
+    result.mkdir(parents=True, exist_ok=True)
+    return result

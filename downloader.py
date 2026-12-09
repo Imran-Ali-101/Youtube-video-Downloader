@@ -1,7 +1,7 @@
-"""StreamGet v2.1 entry point.
+"""StreamGet v2.2 entry point.
 
-Thin launcher: routes between onboarding and the main window.
-Importing this module has no side effects.
+Thin launcher: builds the main window, which hosts the first-run setup
+wizard as its "setup" page. Importing this module has no side effects.
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ from pathlib import Path
 
 from app_paths import APP_VERSION, load_config, update_config
 from main_window import MainView
-from onboarding import OnboardingView
 from theme import apply_theme, resolve_theme
 
 
@@ -69,7 +68,7 @@ def main() -> None:
         "config": config,
         "theme_setting": config.get("theme", "system"),
         "theme": resolve_theme(config.get("theme", "system")),
-        "current": None,  # "onboarding" | "main"
+        "page": "download" if config.get("onboarded") else "setup",
     }
 
     def _clear_container() -> None:
@@ -82,30 +81,11 @@ def main() -> None:
         state["config"] = update_config(theme=new_setting)
         state["theme"] = resolve_theme(new_setting)
         apply_theme(root, state["theme"])
-        # Rebuild the current view so all widgets pick up the new theme.
-        if state["current"] == "onboarding":
-            show_onboarding()
-        else:
-            show_main()
-
-    def show_onboarding() -> None:
-        state["current"] = "onboarding"
-        state["config"] = load_config()
-        state["theme_setting"] = state["config"].get("theme", "system")
-        state["theme"] = resolve_theme(state["theme_setting"])
-        apply_theme(root, state["theme"])
-        _clear_container()
-        view = OnboardingView(
-            container,
-            theme=state["theme"],
-            config=state["config"],
-            on_finish=show_main,
-            on_toggle_theme=toggle_theme,
-        )
-        view.pack(fill=tk.BOTH, expand=True)
+        # Rebuild the main view so all widgets pick up the new theme,
+        # preserving the current page.
+        show_main()
 
     def show_main() -> None:
-        state["current"] = "main"
         state["config"] = load_config()
         state["theme_setting"] = state["config"].get("theme", "system")
         state["theme"] = resolve_theme(state["theme_setting"])
@@ -115,16 +95,14 @@ def main() -> None:
             container,
             theme=state["theme"],
             config=state["config"],
-            on_open_onboarding=show_onboarding,
             on_toggle_theme=toggle_theme,
+            initial_page=state["page"],
+            on_page_change=lambda p: state.__setitem__("page", p),
         )
         view.pack(fill=tk.BOTH, expand=True)
 
     apply_theme(root, state["theme"])
-    if config.get("onboarded"):
-        show_main()
-    else:
-        show_onboarding()
+    show_main()
 
     root.mainloop()
 

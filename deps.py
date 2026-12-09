@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from app_paths import bin_dir
+from app_paths import bin_dir, subprocess_no_window
 
 YTDLP_URLS = {
     "Windows": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
@@ -112,6 +112,7 @@ def _run_version(cmd: list[str], timeout: float = 5.0) -> str | None:
             capture_output=True,
             text=True,
             timeout=timeout,
+            **subprocess_no_window(),
         )
         if result.returncode == 0:
             output = (result.stdout or "").strip()

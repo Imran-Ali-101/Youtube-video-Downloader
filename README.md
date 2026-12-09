@@ -4,10 +4,11 @@ StreamGet is a small desktop app for downloading videos and playlists from YouTu
 
 ## Features
 
-- Download queue with per-item progress and cancel
+- Download queue with thumbnails, per-item progress, and cancel
+- Sidebar navigation between the Download, History, and Setup pages, with light and dark themes
 - Quality choices up to 8K, with MP4 or WebM format
 - Playlist ranges (start and end item)
-- History with open-file and open-folder actions
+- History with thumbnails and open-file/open-folder actions
 - Pause and resume on Linux and macOS*
 - First-run setup wizard that downloads yt-dlp and ffmpeg (about 60 MB, no administrator rights needed)
 
@@ -40,7 +41,7 @@ If yt-dlp or ffmpeg is missing, the wizard downloads it with progress and a live
 - Windows: `%LOCALAPPDATA%\StreamGet\bin`
 - Linux: `~/.local/share/StreamGet/bin`
 
-You can re-run the checks and downloads at any time with the **Setup tools** button in the main window.
+You can re-run the checks and downloads at any time from the **Setup** page in the sidebar. Queue and history rows show a thumbnail when one is available; thumbnails for new downloads are fetched when an item is added to the queue.
 
 To uninstall, delete `StreamGet.exe` on Windows, or run `sudo apt remove streamget` on Linux. You can also delete the StreamGet app-data folder (`%LOCALAPPDATA%\StreamGet` on Windows, `~/.local/share/StreamGet` on Linux) to remove its settings, history, and downloaded tools.
 
@@ -50,7 +51,7 @@ To uninstall, delete `StreamGet.exe` on Windows, or run `sudo apt remove streamg
 python3 downloader.py
 ```
 
-StreamGet v2.1 needs no pip packages at runtime (standard library only). Two optional fallbacks when running from source:
+StreamGet v2.2 needs no pip packages at runtime (standard library only). Two optional fallbacks when running from source:
 
 - `pip install yt-dlp` lets StreamGet use yt-dlp as a Python module (`python -m yt_dlp`)
 - Put ffmpeg on your PATH, or let the setup wizard download it on first run
