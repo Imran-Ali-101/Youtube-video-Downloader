@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+# Ensure project root is importable when tests are run from repo root.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from engine import (
+    DownloadRequest,
+    DownloadResult,
+    DownloaderEngine,
+    build_command,
+    parse_progress_line,
+)
+
+
+FAKE_YTDLP = r'''
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+
+mode = os.environ.get("FAKE_YTDLP_MODE", "success")
+out_dir = Path(os.environ.get("FAKE_OUT_DIR", "."))
+out_dir.mkdir(parents=True, exist_ok=True)
+# destination name is predictable
+filename = os.environ.get("FAKE_FILENAME", "video (1080p).mp4")
+dest = out_dir / filename
+
+def emit_progress(pct, total="10.00MiB", speed="1.23MiB/s", eta="00:05"):
+    print(f"[download]  {pct:>5} of ~{total} at {speed} ETA {eta}", flush=True)
+
+if mode == "success":
+    print(f"[download] Destination: {dest}", flush=True)
+    for p in ("0.0%", "42.3%", "100.0%"):
+        emit_progress(p)
+        time.sleep(0.05)
+    # create the file
+    dest.write_bytes(b"fake video content")
+    print(f"STREAMGET_FILE:{dest}", flush=True)
+    sys.exit(0)
+
+if mode == "error_no_file":
+    print("[download] Destination: " + str(dest), flush=True)
+    emit_progress("10.0%")
+    print("ERROR: unable to extract video data", flush=True)
+    sys.exit(1)
+
+if mode == "exit0_no_marker":
+    # Reproduces reported bug: exits 0, prints progress, but creates no file and no marker.
+    print(f"[download] Destination: {dest}", flush=True)
+    emit_progress("50.0%")
+    emit_progress("100.0%")
+    # no file, no marker
+    sys.exit(0)
+
+if mode == "marker_missing_file":
+    print(f"[download] Destination: {dest}", flush=True)
+    emit_progress("100.0%")
+    # print marker but do NOT create the file
+    print(f"STREAMGET_FILE:{dest}", flush=True)
+    sys.exit(0)
+
+if mode == "slow_for_cancel":
+    print(f"[download] Destination: {dest}", flush=True)
+    # keep printing progress lines until killed
+    i = 0
+    while True:
+        pct = min(99.0, i * 1.0)
+        print(f"[download]  {pct:.1f}% of ~10.00MiB at 1.00MiB/s ETA 00:30", flush=True)
+        time.sleep(0.1)
+        i += 1
+
+print("ERROR: unknown fake mode", flush=True)
+sys.exit(2)
+'''
+
+
+def write_fake(tmp_path: Path) -> Path:
+    script = tmp_path / "fake_ytdlp.py"
+    script.write_text(FAKE_YTDLP, encoding="utf-8")
+    return script
+
+
+def make_req(tmp_path: Path, fake: Path, mode: str, **kwargs) -> DownloadRequest:
+    env_out = tmp_path / "out"
+    env_out.mkdir(parents=True, exist_ok=True)
+    # The fake script reads env vars; we pass them via ytdlp_cmd wrapper? No - ytdlp_cmd is the command.
+    # Instead we invoke via a small shim: [sys.executable, fake] and set env in the engine? Engine doesn't set env.
+    # So we bake env selection into the fake by using a wrapper script that exports env.
+    wrapper = tmp_path / f"wrapper_{mode}.py"
+    wrapper.write_text(
+        "from __future__ import annotations\n"
+        "import os, sys, runpy\n"
+        f"os.environ['FAKE_YTDLP_MODE'] = {mode!r}\n"
+        f"os.environ['FAKE_OUT_DIR'] = {str(env_out)!r}\n"
+        f"os.environ['FAKE_FILENAME'] = os.environ.get('FAKE_FILENAME', 'video (1080p).mp4')\n"
+        f"runpy.run_path({str(fake)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    req = DownloadRequest(
+        url="https://example.com/watch?v=abc",
+        save_dir=env_out,
+        ytdlp_cmd=[sys.executable, str(wrapper)],
+        **kwargs,
+    )
+    return req
+
+
+def collect_events():
+    events = []
+    lock = threading.Lock()
+
+    def on_event(ev):
+        with lock:
+            events.append(ev)
+
+    return events, on_event
+
+
+class TestBuildCommand:
+    def test_build_command_quality_and_format(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/v",
+            save_dir=tmp_path,
+            quality="1080",
+            container="mp4",
+            ytdlp_cmd=["yt-dlp"],
+            ffmpeg_path=tmp_path / "bin" / "ffmpeg.exe",
+            overwrite=False,
+        )
+        cmd = build_command(req)
+        # base
+        assert cmd[0] == "yt-dlp"
+        assert "--newline" in cmd
+        assert "--no-color" in cmd
+        # output template
+        o_idx = cmd.index("-o")
+        assert cmd[o_idx + 1] == str(tmp_path / "%(title).150s (%(height)sp).%(ext)s")
+        # print marker (after_move ensures we get the final merged/moved file path)
+        p_idx = cmd.index("--print")
+        assert cmd[p_idx + 1] == "after_move:STREAMGET_FILE:%(filepath)s"
+        # format
+        f_idx = cmd.index("-f")
+        fmt = cmd[f_idx + 1]
+        assert "height<=1080" in fmt
+        assert "[ext=mp4]" in fmt
+        assert "m4a" in fmt
+        # merge
+        m_idx = cmd.index("--merge-output-format")
+        assert cmd[m_idx + 1] == "mp4"
+        # ffmpeg location uses parent dir
+        ff_idx = cmd.index("--ffmpeg-location")
+        assert cmd[ff_idx + 1] == str((tmp_path / "bin").resolve()) or cmd[ff_idx + 1] == str(tmp_path / "bin")
+        # overwrite default off
+        assert "--no-overwrites" in cmd
+        assert "--force-overwrites" not in cmd
+        # url after --
+        assert cmd[-2] == "--"
+        assert cmd[-1] == "https://example.com/v"
+
+        # best quality
+        req2 = DownloadRequest(url="https://e.com/v", save_dir=tmp_path, quality="best", container="webm", ytdlp_cmd=["yt-dlp"])
+        cmd2 = build_command(req2)
+        f2 = cmd2[cmd2.index("-f") + 1]
+        assert f2 == "bv*+ba/b"
+        assert cmd2[cmd2.index("--merge-output-format") + 1] == "webm"
+
+        # overwrite true
+        req3 = DownloadRequest(url="https://e.com/v", save_dir=tmp_path, quality="720", container="best", ytdlp_cmd=["yt-dlp"], overwrite=True)
+        cmd3 = build_command(req3)
+        assert "--force-overwrites" in cmd3
+        assert "--merge-output-format" not in cmd3  # container "best" => no merge flag
+
+    def test_build_command_playlist_range(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            quality="1080",
+            container="mp4",
+            ytdlp_cmd=["yt-dlp"],
+            playlist_start=2,
+            playlist_end=5,
+        )
+        cmd = build_command(req)
+        pi = cmd.index("--playlist-items")
+        assert cmd[pi + 1] == "2-5"
+        assert "--ignore-errors" in cmd
+
+        # only end set
+        req2 = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            playlist_end=3,
+            ytdlp_cmd=["yt-dlp"],
+        )
+        cmd2 = build_command(req2)
+        pi2 = cmd2.index("--playlist-items")
+        assert cmd2[pi2 + 1] == "1-3"
+        assert "--ignore-errors" in cmd2
+
+        # single video (no range) -> no playlist flags
+        req3 = DownloadRequest(url="https://example.com/watch?v=1", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"])
+        cmd3 = build_command(req3)
+        assert "--playlist-items" not in cmd3
+        assert "--ignore-errors" not in cmd3
+
+    def test_build_command_rejects_empty_url(self, tmp_path: Path):
+        with pytest.raises(ValueError):
+            build_command(DownloadRequest(url="", save_dir=tmp_path))
+        with pytest.raises(ValueError):
+            build_command(DownloadRequest(url="   ", save_dir=tmp_path))
+        with pytest.raises(ValueError):
+            build_command(DownloadRequest(url="Paste YouTube / playlist URL here...", save_dir=tmp_path))
+        with pytest.raises(ValueError):
+            build_command(DownloadRequest(url="https://x.com", save_dir=tmp_path, quality="999"))
+
+
+class TestParseProgressLine:
+    def test_parse_progress_line(self):
+        line = "[download]  42.3% of ~10.00MiB at 1.23MiB/s ETA 00:05"
+        ev = parse_progress_line(line)
+        assert ev is not None
+        assert ev.type == "progress"
+        assert ev.percent == pytest.approx(42.3)
+        assert ev.total_bytes == 10 * 1024 * 1024
+        assert ev.downloaded_bytes == int((42.3 / 100.0) * 10 * 1024 * 1024)
+        assert ev.speed == "1.23MiB/s"
+        assert ev.eta == "00:05"
+
+        # marker
+        ev2 = parse_progress_line("STREAMGET_FILE:/tmp/foo.mp4")
+        assert ev2 is not None
+        assert ev2.type == "file_finished"
+        assert ev2.filepath == "/tmp/foo.mp4"
+
+        # error
+        ev3 = parse_progress_line("ERROR: something went wrong")
+        assert ev3 is not None
+        assert ev3.type == "error"
+        assert "something went wrong" in ev3.message
+
+        # destination
+        ev4 = parse_progress_line("[download] Destination: /tmp/My Video (1080p).mp4")
+        assert ev4 is not None
+        assert ev4.type == "log"
+        assert ev4.filename == "/tmp/My Video (1080p).mp4"
+
+        # unknown
+        assert parse_progress_line("some other line") is None
+        assert parse_progress_line("") is None
+
+
+class TestDownloadRegression:
+    def test_success_creates_file_and_counts(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "success")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is True
+        assert result.succeeded == 1
+        assert result.failed == 0
+        assert result.returncode == 0
+        assert len(result.files) == 1
+        assert Path(result.files[0]).exists()
+        # saw a file_finished and a finished event
+        types = [e.type for e in events]
+        assert "file_finished" in types
+        assert "progress" in types
+        assert types[-1] == "finished"
+        # no success-claim from engine beyond accurate counts; finished message is informational
+        finished = [e for e in events if e.type == "finished"][-1]
+        assert "1" in finished.message
+
+    def test_error_exit1_no_file_is_failure(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "error_no_file")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert result.succeeded == 0
+        assert result.failed >= 1
+        assert result.returncode != 0
+        assert result.files == []
+        assert any("unable to extract" in e.lower() for e in result.errors)
+
+    def test_exit0_but_no_file_no_marker_is_failure(self, tmp_path: Path):
+        """The reported bug: process exits 0 but nothing was actually downloaded."""
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "exit0_no_marker")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert result.succeeded == 0
+        # must not be counted as success
+        assert result.files == []
+        # returncode is 0 but ok must still be false because no verified file
+        assert result.returncode == 0
+
+    def test_marker_for_missing_file_is_failure(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "marker_missing_file")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert result.succeeded == 0
+        assert result.files == []
+        assert any("missing" in e.lower() for e in result.errors)
+
+    def test_missing_ytdlp_command_returns_failure_result(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/v",
+            save_dir=tmp_path,
+            ytdlp_cmd=["/definitely/not/a/real/binary-xyz"],
+        )
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert result.succeeded == 0
+        assert result.failed >= 1
+        assert result.returncode is None
+        assert result.errors
+
+
+class TestCancel:
+    def test_cancel(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "slow_for_cancel")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        cancel = threading.Event()
+
+        result_holder = {}
+
+        def run():
+            result_holder["result"] = engine.download(req, cancel)
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+        # wait for first event to confirm it started
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if events:
+                break
+            time.sleep(0.05)
+        assert events, "engine did not emit any events"
+        cancel.set()
+        t.join(timeout=5)
+        assert not t.is_alive(), "download did not return promptly after cancel"
+
+        result = result_holder["result"]
+        assert result.ok is False
+        assert result.succeeded == 0
+        assert any("cancel" in e.lower() for e in result.errors)
+        # finished event emitted
+        assert any(e.type == "finished" for e in events)

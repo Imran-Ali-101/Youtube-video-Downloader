@@ -1,16 +1,23 @@
-name: Build Windows EXE & Linux DEB
+name: Build StreamGet packages
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
-jobs:
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 
-  #  WINDOWS — EXE + NSIS Installer (Start Menu & Desktop shortcut)
+jobs:
+  # Windows: one direct portable StreamGet.exe that runs when double-clicked.
+  # Thin package (v2.1): no installer is created and no shortcuts are made.
+  # yt-dlp and ffmpeg are intentionally NOT installed or bundled here; the
+  # first-run onboarding wizard downloads them portably into the per-user
+  # app-data folder, so only PyInstaller is needed to build the EXE.
   build-windows:
     runs-on: windows-latest
     steps:
@@ -20,127 +27,48 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - name: Install Python dependencies
-        run: pip install -r requirements.txt
+      # Only PyInstaller: yt-dlp/ffmpeg are intentionally NOT installed or
+      # bundled — onboarding downloads them portably on first run.
+      - name: Install PyInstaller only
+        run: pip install pyinstaller
 
-      - name: Build EXE with PyInstaller
-        run: |
-          pyinstaller --onefile --windowed --name "VideoDownloader" `
-            --add-data "logo.ico;." `
-            --add-data "logo.png;." `
-            --icon "logo.ico" `
-            downloader.py
+      - name: Build portable EXE with PyInstaller
+        run: pyinstaller --onefile --windowed --name StreamGet --icon logo.ico --add-data "logo.ico;." --add-data "logo.png;." --exclude-module yt_dlp downloader.py
 
-      - name: Install NSIS
-        run: choco install nsis -y
-
-      - name: Create NSIS installer script
-        run: |
-          @"
-          !include "MUI2.nsh"
-          !include "LogicLib.nsh"
-
-          Name "StreamGet"
-          OutFile "StreamGet_Setup.exe"
-          InstallDir "`$PROGRAMFILES\StreamGet"
-          InstallDirRegKey HKCU "Software\StreamGet" ""
-          RequestExecutionLevel admin
-          Unicode True
-
-          !insertmacro MUI_PAGE_WELCOME
-          !insertmacro MUI_PAGE_DIRECTORY
-          !insertmacro MUI_PAGE_INSTFILES
-          !insertmacro MUI_PAGE_FINISH
-
-          !insertmacro MUI_UNPAGE_CONFIRM
-          !insertmacro MUI_UNPAGE_INSTFILES
-
-          !insertmacro MUI_LANGUAGE "English"
-
-          Section "StreamGet" SecMain
-            SetOutPath "`$INSTDIR"
-            File "dist\VideoDownloader.exe"
-            File "logo.ico"
-
-            ; Start Menu shortcut
-            CreateDirectory "`$SMPROGRAMS\StreamGet"
-            CreateShortcut "`$SMPROGRAMS\StreamGet\StreamGet.lnk" "`$INSTDIR\VideoDownloader.exe" "" "`$INSTDIR\logo.ico"
-            CreateShortcut "`$SMPROGRAMS\StreamGet\Uninstall.lnk" "`$INSTDIR\Uninstall.exe"
-
-            ; Desktop shortcut
-            CreateShortcut "`$DESKTOP\StreamGet.lnk" "`$INSTDIR\VideoDownloader.exe" "" "`$INSTDIR\logo.ico"
-
-            ; Registry for uninstaller (Add/Remove Programs)
-            WriteRegStr HKCU "Software\StreamGet" "" "`$INSTDIR"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet" "DisplayName" "StreamGet Video Downloader"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet" "UninstallString" "`$INSTDIR\Uninstall.exe"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet" "DisplayIcon" "`$INSTDIR\logo.ico"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet" "Publisher" "Md. Imran Ali"
-            WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet" "DisplayVersion" "2.0"
-
-            ; FFmpeg auto-install via winget
-            nsExec::Exec 'winget install --id Gyan.FFmpeg -e --accept-source-agreements --accept-package-agreements'
-            WriteUninstaller "`$INSTDIR\Uninstall.exe"
-          SectionEnd
-
-          Section "Uninstall"
-            Delete "`$INSTDIR\VideoDownloader.exe"
-            Delete "`$INSTDIR\logo.ico"
-            Delete "`$INSTDIR\Uninstall.exe"
-            RMDir  "`$INSTDIR"
-
-            Delete "`$SMPROGRAMS\StreamGet\StreamGet.lnk"
-            Delete "`$SMPROGRAMS\StreamGet\Uninstall.lnk"
-            RMDir  "`$SMPROGRAMS\StreamGet"
-
-            Delete "`$DESKTOP\StreamGet.lnk"
-
-            DeleteRegKey HKCU "Software\StreamGet"
-            DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet"
-          SectionEnd
-          "@ | Out-File -Encoding ASCII installer.nsi
-
-      - name: Build NSIS installer
-        run: |
-          & "C:\Program Files (x86)\NSIS\makensis.exe" installer.nsi
-
-      - name: Upload portable EXE as artifact
+      - name: Upload EXE artifact
         uses: actions/upload-artifact@v4
         with:
-          name: VideoDownloader-Windows-Portable
-          path: dist/VideoDownloader.exe
+          name: StreamGet-Windows-exe
+          path: dist/StreamGet.exe
 
-      - name: Upload installer as artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: StreamGet-Windows-Setup
-          path: StreamGet_Setup.exe
-
-      - name: Create / update Release
-        uses: softprops/action-gh-release@v2
+      - name: Add EXE to release
         if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: "latest"
           name: "Latest Build"
-          files: |
-            dist/VideoDownloader.exe
-            StreamGet_Setup.exe
+          files: dist/StreamGet.exe
+          token: ${{ github.token }}
           body: |
-            ## StreamGet v2.0
+            ## StreamGet v2.1
 
             ### Windows
-            - **StreamGet_Setup.exe** — Installer (Start Menu + Desktop shortcut)
-            - **VideoDownloader.exe** — Portable (no install needed)
+            - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer and no shortcut is created.
 
             ### Linux
-            - **StreamGet_Linux.deb** — Debian/Ubuntu package
-          token: ${{ secrets.GITHUB_TOKEN }}
+            - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu.
 
+            ### First run
+            Neither package bundles yt-dlp or ffmpeg. On first run, the setup wizard checks for them and downloads any missing tools (about 60 MB) into your user folder. No administrator rights are needed for those downloads.
 
-
-  #  LINUX — Binary + .deb package (App Menu shortcut)
+  # Linux: a .deb that ships the Python source scripts directly (no
+  # freezing step on Linux) plus a launcher, a desktop entry, and an icon. The desktop
+  # entry puts StreamGet in the app menu only; nothing is written to any
+  # Desktop folder. Like the EXE, this is a thin package: the control file
+  # depends only on python3 and python3-tk, and yt-dlp/ffmpeg are fetched
+  # portably by onboarding (or found on PATH).
   build-linux:
     runs-on: ubuntu-latest
     steps:
@@ -150,104 +78,125 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg python3-tk
+      # python3-tk is needed so the import sanity check below can import the
+      # UI modules (import-only; no Tk window is created).
+      - name: Install Tkinter system package
+        run: sudo apt-get update && sudo apt-get install -y python3-tk
 
-      - name: Install Python dependencies
+      # Fail the build early if any shipped module is broken. Import-only:
+      # importing these modules does not instantiate Tk. Uses system python3
+      # (served by the apt python3-tk package), not setup-python's python.
+      - name: Sanity check (compile and imports)
         run: |
-          pip install -r requirements.txt
-          pip install pyinstaller
+          python3 -m py_compile downloader.py main_window.py onboarding.py theme.py engine.py deps.py app_paths.py
+          python3 -c "import deps, engine, app_paths, theme, onboarding, main_window, downloader; print('imports ok')"
 
-      - name: Build Linux binary
+      - name: Assemble deb package tree
         run: |
-          pyinstaller --onefile --noconsole --name "VideoDownloader" \
-            --add-data "logo.png:." \
-            downloader.py
-
-      - name: Create .deb package
-        run: |
-          mkdir -p deb_pkg/usr/local/bin
+          mkdir -p deb_pkg/usr/share/streamget
+          mkdir -p deb_pkg/usr/bin
           mkdir -p deb_pkg/usr/share/applications
           mkdir -p deb_pkg/usr/share/icons/hicolor/256x256/apps
           mkdir -p deb_pkg/DEBIAN
+          chmod 755 deb_pkg/DEBIAN
 
-          # Binary
-          cp dist/VideoDownloader deb_pkg/usr/local/bin/VideoDownloader
-          chmod +x deb_pkg/usr/local/bin/VideoDownloader
+          cp downloader.py main_window.py onboarding.py theme.py engine.py deps.py app_paths.py deb_pkg/usr/share/streamget/
 
-          # Icon
+          cat > deb_pkg/usr/bin/streamget <<'EOF'
+          #!/bin/sh
+          exec python3 /usr/share/streamget/downloader.py "$@"
+          EOF
+          chmod 755 deb_pkg/usr/bin/streamget
+
           cp logo.png deb_pkg/usr/share/icons/hicolor/256x256/apps/streamget.png
 
-          # .desktop file — App Menu entry
-          cat > deb_pkg/usr/share/applications/streamget.desktop << 'EOF'
+          cat > deb_pkg/usr/share/applications/streamget.desktop <<'EOF'
           [Desktop Entry]
-          Version=2.0
+          Type=Application
+          Version=2.1.0
           Name=StreamGet
-          Comment=Video Downloader — YouTube, playlists and more
-          Exec=/usr/local/bin/VideoDownloader
+          Comment=Video and playlist downloader
+          Exec=streamget
           Icon=streamget
           Terminal=false
-          Type=Application
           Categories=Network;Video;
           Keywords=youtube;download;video;playlist;
-          StartupWMClass=VideoDownloader
+          StartupWMClass=StreamGet
           EOF
 
-          # DEBIAN control
-          cat > deb_pkg/DEBIAN/control << 'EOF'
+          # No ffmpeg/yt-dlp Depends: onboarding downloads them portably into
+          # the user folder, and PATH installs are detected too.
+          cat > deb_pkg/DEBIAN/control <<'EOF'
           Package: streamget
-          Version: 2.0
-          Architecture: amd64
+          Version: 2.1.0
+          Architecture: all
           Maintainer: Md. Imran Ali <imran.28279@gmail.com>
-          Depends: ffmpeg, python3-tk
+          Depends: python3, python3-tk
           Description: StreamGet Video Downloader
-           Download videos and playlists from YouTube and other sites.
-           Supports quality selection, pause/resume, and playlist ranges.
+           Download videos and playlists (YouTube and more) with a quality picker,
+           playlist ranges, a download queue and history. On first run StreamGet
+           downloads its yt-dlp and ffmpeg tools into your home folder; no
+           administrator rights are needed for those downloads.
           EOF
 
-          # postinst — install করার পর icon cache update করে
-          cat > deb_pkg/DEBIAN/postinst << 'EOF'
-          #!/bin/bash
+          cat > deb_pkg/DEBIAN/postinst <<'EOF'
+          #!/bin/sh
           set -e
           if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-              gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+            gtk-update-icon-cache -f -q /usr/share/icons/hicolor || true
           fi
           if command -v update-desktop-database >/dev/null 2>&1; then
-              update-desktop-database /usr/share/applications || true
+            update-desktop-database -q /usr/share/applications || true
           fi
+          exit 0
           EOF
           chmod 755 deb_pkg/DEBIAN/postinst
 
-          # postrm — updates cache after uninstall
-          cat > deb_pkg/DEBIAN/postrm << 'EOF'
-          #!/bin/bash
+          cat > deb_pkg/DEBIAN/postrm <<'EOF'
+          #!/bin/sh
           set -e
           if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-              gtk-update-icon-cache -f -t /usr/share/icons/hicolor || true
+            gtk-update-icon-cache -f -q /usr/share/icons/hicolor || true
           fi
           if command -v update-desktop-database >/dev/null 2>&1; then
-              update-desktop-database /usr/share/applications || true
+            update-desktop-database -q /usr/share/applications || true
           fi
+          exit 0
           EOF
           chmod 755 deb_pkg/DEBIAN/postrm
 
-          dpkg-deb --build deb_pkg StreamGet_Linux.deb
+      - name: Build deb package
+        run: dpkg-deb --build --root-owner-group deb_pkg StreamGet_Linux.deb
 
-      - name: Upload .deb as artifact
+      - name: List deb contents and info
+        run: |
+          dpkg-deb --contents StreamGet_Linux.deb
+          dpkg-deb --info StreamGet_Linux.deb | head -20
+
+      - name: Upload deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: StreamGet-Linux
+          name: StreamGet-Linux-deb
           path: StreamGet_Linux.deb
 
-      - name: Add .deb to Release
-        uses: softprops/action-gh-release@v2
+      - name: Add deb to release
         if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
         with:
           tag_name: "latest"
           name: "Latest Build"
           files: StreamGet_Linux.deb
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ github.token }}
+          body: |
+            ## StreamGet v2.1
+
+            ### Windows
+            - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer and no shortcut is created.
+
+            ### Linux
+            - **StreamGet_Linux.deb** is in this same release. Install it with `sudo apt install ./StreamGet_Linux.deb`; StreamGet then appears in your app menu.
+
+            ### First run
+            Neither package bundles yt-dlp or ffmpeg. On first run, the setup wizard checks for them and downloads any missing tools (about 60 MB) into your user folder. No administrator rights are needed for those downloads.

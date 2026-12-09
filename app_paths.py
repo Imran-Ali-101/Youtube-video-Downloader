@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import json
+import os
+import platform
+import subprocess
+from pathlib import Path
+
+APP_NAME = "StreamGet"
+APP_VERSION = "2.1.0"
+HISTORY_LIMIT = 200
+
+DEFAULT_CONFIG = {
+    "last_folder": str(Path.home() / "Videos"),
+    "theme": "system",
+    "onboarded": False,
+    "quality": "1080",
+    "container": "mp4",
+}
+
+
+def app_data_dir() -> Path:
+    """Return the per-user app-data directory, creating it if needed."""
+    system = platform.system()
+    if system == "Windows":
+        base = os.environ.get("LOCALAPPDATA")
+        if not base:
+            base = str(Path.home() / "AppData" / "Local")
+    elif system == "Darwin":
+        base = str(Path.home() / "Library" / "Application Support")
+    else:
+        # Linux
+        xdg = os.environ.get("XDG_DATA_HOME")
+        if xdg:
+            base = xdg
+        else:
+            base = str(Path.home() / ".local" / "share")
+    result = Path(base) / APP_NAME
+    result.mkdir(parents=True, exist_ok=True)
+    return result
+
+
+def bin_dir() -> Path:
+    """Return the bin subdirectory inside app_data_dir, creating it if needed."""
+    result = app_data_dir() / "bin"
+    result.mkdir(parents=True, exist_ok=True)
+    return result
+
+
+def config_path() -> Path:
+    return app_data_dir() / "config.json"
+
+
+def history_path() -> Path:
+    return app_data_dir() / "history.json"
+
+
+def load_config() -> dict:
+    """Load config from disk, returning defaults on any error."""
+    defaults = dict(DEFAULT_CONFIG)
+    try:
+        path = config_path()
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                defaults.update(data)
+    except Exception:
+        pass
+    return defaults
+
+
+def save_config(data: dict) -> None:
+    """Write config dict to disk, swallowing errors."""
+    try:
+        path = config_path()
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
+def update_config(**kw) -> dict:
+    """Merge keyword args into config, save, and return the merged dict."""
+    config = load_config()
+    config.update(kw)
+    save_config(config)
+    return config
+
+
+def load_history() -> list[dict]:
+    """Load download history from disk, returning [] on any error."""
+    try:
+        path = history_path()
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def add_history(entry: dict) -> None:
+    """Prepend an entry to history, cap at HISTORY_LIMIT, and save."""
+    try:
+        history = load_history()
+        history.insert(0, entry)
+        if len(history) > HISTORY_LIMIT:
+            history = history[:HISTORY_LIMIT]
+        path = history_path()
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(history, f, indent=2)
+    except Exception:
+        pass
+
+
+def clear_history() -> None:
+    """Clear the history file."""
+    try:
+        path = history_path()
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump([], f)
+    except Exception:
+        pass
+
+
+def open_path(path: str | Path) -> None:
+    """Open a file or URL using the platform's default handler."""
+    system = platform.system()
+    path_str = str(path)
+    try:
+        if system == "Windows":
+            os.startfile(path_str)  # type: ignore[attr-defined]
+        elif system == "Darwin":
+            subprocess.run(["open", path_str], check=True)
+        else:
+            subprocess.run(["xdg-open", path_str], check=True)
+    except Exception as exc:
+        raise RuntimeError(str(exc))
