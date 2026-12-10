@@ -125,6 +125,9 @@ def _run_version(cmd: list[str], timeout: float = 5.0) -> str | None:
     return None
 
 
+PROGRESS_STEP = 1
+
+
 def _download(
     url: str,
     dest_tmp: Path,
@@ -165,8 +168,8 @@ def _download(
                 received += len(chunk)
 
                 if on_progress and total and total > 0:
-                    pct = min(int(received / total * 100), 100)
-                    if pct >= last_logged_pct + 10 or pct == 100:
+                    pct = min(int(received * 100 // total), 100)
+                    if pct >= last_logged_pct + PROGRESS_STEP or pct == 100:
                         last_logged_pct = pct
                         on_progress(pct, f"Downloading... {pct}%")
 

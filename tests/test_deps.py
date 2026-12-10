@@ -745,3 +745,60 @@ def test_check_dependencies_found_when_version_probe_succeeds(tmp_path: Path) ->
     assert report.ffmpeg.version == "ffmpeg version 6.0"
     assert report.ytdlp.found is True
     assert report.ytdlp.version == "2026.01.01"
+
+
+def test_download_reports_progress_every_1_percent(tmp_path: Path, monkeypatch) -> None:
+    from deps import PROGRESS_STEP, _download
+    import urllib.request
+
+    assert PROGRESS_STEP == 1
+
+    total = 1000
+    chunks = [b"x" * 10 for _ in range(100)]  # 100 chunks * 10 bytes = 1000
+    it = iter(chunks)
+
+    class FakeResponse:
+        headers = {"Content-Length": str(total)}
+
+        def read(self, n=-1):
+            try:
+                return next(it)
+            except StopIteration:
+                return b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def fake_urlopen(req, timeout=30):
+        return FakeResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    calls: list[tuple[int | None, str]] = []
+
+    def on_progress(percent, msg):
+        calls.append((percent, msg))
+
+    dest = tmp_path / "out.bin"
+    _download("https://example.com/file.bin", dest, on_progress=on_progress)
+
+    assert dest.read_bytes() == b"x" * total
+
+    # First call is the "Starting download" marker.
+    assert calls[0][0] is None
+    assert "Starting download" in calls[0][1]
+
+    progress_calls = [(p, m) for p, m in calls[1:-1]]
+    percents = [p for p, _m in progress_calls]
+
+    # Every 1% step should be reported (no 10-step gaps).
+    assert percents == list(range(1, 101))
+    for prev, cur in zip(percents, percents[1:]):
+        assert cur - prev == 1
+
+    # Final call is the completion line.
+    assert calls[-1][0] == 100
+    assert calls[-1][1].startswith("Download complete:")
