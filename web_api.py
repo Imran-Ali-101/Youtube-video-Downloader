@@ -303,6 +303,113 @@ def _uninstall_reg_key() -> str:
     return r"Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet"
 
 
+def _needs_replace(src: Path, dest: Path) -> bool:
+    """Return True when the installed copy should be replaced by src.
+
+    Rule (mtime-only, documented): replace when dest is missing, or when src is
+    newer than dest by more than 2 seconds. Same-version/different-size cases are
+    not compared (mtime is the source of truth) so a freshly downloaded build with
+    a newer mtime wins when the app is updated from this app.
+    """
+    if not dest.exists():
+        return True
+    try:
+        return src.stat().st_mtime > (dest.stat().st_mtime + 2)
+    except Exception:
+        return True
+
+
+def _shortcut_ps(lnk: Path, target: Path) -> str:
+    """PowerShell script that creates a Start Menu shortcut pointing at target.
+
+    The shortcut always targets the installed exe (target), never the downloaded
+    source path.
+    """
+    return (
+        f'$ws = New-Object -ComObject WScript.Shell; '
+        f'$s = $ws.CreateShortcut("{lnk}"); '
+        f'$s.TargetPath = "{target}"; '
+        f'$s.WorkingDirectory = "{target.parent}"; '
+        f'$s.IconLocation = "{target}"; '
+        f'$s.Save()'
+    )
+
+
+def _write_start_menu_shortcut(target: Path) -> None:
+    lnk = _start_menu_lnk()
+    lnk.parent.mkdir(parents=True, exist_ok=True)
+    # Unconditionally delete stale shortcut first so it can never keep pointing
+    # at an old/downloaded location.
+    try:
+        lnk.unlink(missing_ok=True)
+    except Exception:
+        pass
+    ps = _shortcut_ps(lnk, target)
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+        capture_output=True,
+        timeout=60,
+        **subprocess_no_window(),
+    )
+
+
+def _registry_key_missing() -> bool:
+    try:
+        import winreg  # type: ignore
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _uninstall_reg_key()):
+            return False
+    except Exception:
+        return True
+
+
+def _write_uninstall_registry(dest: Path) -> None:
+    try:
+        import winreg  # type: ignore
+
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _uninstall_reg_key()) as key:
+            winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "StreamGet")
+            winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, APP_VERSION)
+            winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "Md. Imran Ali")
+            winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest.parent))
+            winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(dest))
+            winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, f'"{dest}" --uninstall')
+            winreg.SetValueEx(key, "QuietUninstallString", 0, winreg.REG_SZ, f'"{dest}" --uninstall')
+            winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+            winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+            try:
+                size_kb = int(dest.stat().st_size / 1024)
+            except Exception:
+                size_kb = 0
+            winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, size_kb)
+    except Exception:
+        # Registry is best-effort; the copy + shortcut still make it discoverable.
+        pass
+
+
+def _install_copy_and_shortcut(src: Path, dest: Path) -> dict:
+    """Copy src to the installed location and (re)write shortcut + registry.
+
+    Does not relaunch/close the running app. Returns a result dict.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(".exe.tmp")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        # If dest is locked by another running instance, keep the app usable.
+        raise
+    _write_start_menu_shortcut(dest)
+    _write_uninstall_registry(dest)
+    return {"ok": True, "installed": True, "location": str(dest.parent)}
+
+
 @dataclass
 class _Item:
     item_id: int
@@ -1457,6 +1564,7 @@ class Api:
             installed = _installed_exe().exists()
         except Exception:
             installed = False
+        auto = bool(sys.platform.startswith("win") and getattr(sys, "frozen", False))
         can_install = False
         try:
             src = Path(sys.executable).resolve()
@@ -1473,6 +1581,7 @@ class Api:
             "platform": sys.platform,
             "installed": installed,
             "can_install": can_install,
+            "auto": auto,
             "location": str(_install_dir()),
             "running_from": sys.executable,
         }
@@ -1485,76 +1594,73 @@ class Api:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def auto_install_if_needed(self) -> dict:
+        """Automatically install/update the Windows frozen build into the apps list.
+
+        Called once at startup (see downloader.launch). No UI button, no relaunch.
+        Skips on non-Windows or non-frozen runs. When running the installed copy,
+        self-heals missing shortcut/registry. When running a downloaded/newer exe,
+        copies it to the installed location (mtime rule: replace if dest missing or
+        src mtime > dest mtime + 2s) and rewrites shortcut+registry so the Start
+        Menu shortcut always targets the installed exe.
+        """
+        if not (sys.platform.startswith("win") and getattr(sys, "frozen", False)):
+            return {"installed": False, "skipped": True, "reason": "not-win-frozen"}
+        try:
+            src = Path(sys.executable).resolve()
+            dest = _installed_exe()
+            dest_resolved = dest.resolve()
+
+            # Running the installed copy: self-heal shortcut/registry if missing.
+            if src == dest_resolved:
+                lnk = _start_menu_lnk()
+                needs_heal = (not lnk.exists()) or _registry_key_missing()
+                if needs_heal:
+                    _write_start_menu_shortcut(dest)
+                    _write_uninstall_registry(dest)
+                    self._log("Auto-install: refreshed shortcut/registry (self-heal).")
+                    return {"installed": True, "updated": False, "healed": True, "location": str(dest.parent)}
+                return {"installed": True, "updated": False, "location": str(dest.parent)}
+
+            # Running a downloaded/newer exe: install/replace when needed.
+            if _needs_replace(src, dest):
+                _install_copy_and_shortcut(src, dest)
+                self._log(f"Auto-install: installed/updated to {dest}")
+                return {"installed": True, "updated": True, "location": str(dest.parent)}
+
+            # Dest exists and is not older: still ensure shortcut/registry point at dest.
+            lnk = _start_menu_lnk()
+            if (not lnk.exists()) or _registry_key_missing():
+                _write_start_menu_shortcut(dest)
+                _write_uninstall_registry(dest)
+                self._log("Auto-install: refreshed shortcut/registry.")
+                return {"installed": True, "updated": False, "healed": True, "location": str(dest.parent)}
+            return {"installed": True, "updated": False, "location": str(dest.parent)}
+        except Exception as exc:
+            self._log(f"Auto-install failed: {exc}")
+            return {"installed": False, "error": str(exc)}
+
     def install_to_apps(self) -> dict:
+        """Compatibility wrapper (UI no longer calls this).
+
+        Installs/copies the current frozen exe to the apps list location and
+        writes shortcut+registry. Does NOT relaunch/close the running app.
+        """
         try:
             if not (sys.platform.startswith("win") and getattr(sys, "frozen", False)):
                 return {
                     "ok": False,
                     "error": "Installing to the apps list is only available in the Windows build.",
                 }
-            src = Path(sys.executable)
+            src = Path(sys.executable).resolve()
             dest = _installed_exe()
-            try:
-                if src.resolve() == dest.resolve():
-                    return {"ok": True, "already": True, "installed": True, "location": str(dest.parent)}
-            except Exception:
-                pass
-
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-
-            # Start Menu shortcut
-            lnk = _start_menu_lnk()
-            lnk.parent.mkdir(parents=True, exist_ok=True)
-            ps = (
-                f'$ws = New-Object -ComObject WScript.Shell; '
-                f'$s = $ws.CreateShortcut("{lnk}"); '
-                f'$s.TargetPath = "{dest}"; '
-                f'$s.WorkingDirectory = "{dest.parent}"; '
-                f'$s.IconLocation = "{dest}"; '
-                f'$s.Save()'
-            )
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-                capture_output=True,
-                timeout=60,
-                **subprocess_no_window(),
-            )
-
-            # Registry (Apps & Features / uninstall entry)
-            try:
-                import winreg  # type: ignore
-
-                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _uninstall_reg_key()) as key:
-                    winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "StreamGet")
-                    winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, APP_VERSION)
-                    winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "Md. Imran Ali")
-                    winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest.parent))
-                    winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(dest))
-                    winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, f'"{dest}" --uninstall')
-                    winreg.SetValueEx(key, "QuietUninstallString", 0, winreg.REG_SZ, f'"{dest}" --uninstall')
-                    winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
-                    winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
-                    try:
-                        size_kb = int(dest.stat().st_size / 1024)
-                    except Exception:
-                        size_kb = 0
-                    winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, size_kb)
-            except Exception:
-                # Registry is best-effort; the copy + shortcut still make it discoverable.
-                pass
-
-            # Launch installed copy then close this instance.
-            popen_kwargs = dict(subprocess_no_window())
-            if sys.platform.startswith("win"):
-                flags = int(popen_kwargs.get("creationflags", 0))
-                flags |= 0x00000008  # DETACHED_PROCESS
-                flags |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
-                popen_kwargs["creationflags"] = flags
-            popen_kwargs["close_fds"] = (os.name != "nt")
-            subprocess.Popen([str(dest)], **popen_kwargs)
-            self.close_app()
-            return {"ok": True, "installed": True, "location": str(dest.parent), "relaunched": True}
+            if src == dest.resolve():
+                # Self-heal in place.
+                _write_start_menu_shortcut(dest)
+                _write_uninstall_registry(dest)
+                return {"ok": True, "already": True, "installed": True, "location": str(dest.parent)}
+            _install_copy_and_shortcut(src, dest)
+            return {"ok": True, "installed": True, "location": str(dest.parent)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

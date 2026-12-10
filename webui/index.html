@@ -65,6 +65,10 @@
         <div class="save-label">Save Location:</div>
         <div id="savePath" class="save-path" title="">…</div>
         <button id="browseBtn" class="btn btn-ghost btn-block" type="button">Browse…</button>
+        <div class="side-btns">
+          <button id="openLogsSideBtn" class="btn btn-ghost btn-block" type="button">View logs</button>
+          <button id="sideCheckUpdatesBtn" class="btn btn-ghost btn-block" type="button">Check updates</button>
+        </div>
       </div>
 
       <div id="toolVersions" class="ver-chip">Checking tools…</div>
@@ -203,7 +207,6 @@
           <h3>Updates</h3>
           <div class="update-row">
             <span id="updateCurrent" class="update-current">Current version: v—</span>
-            <button id="checkUpdatesBtn" class="btn btn-ghost" type="button">Check for updates</button>
             <button id="openReleaseBtn" class="btn btn-grad hidden" type="button">Open release page</button>
             <span id="updateStatus" class="dim update-status" aria-live="polite"></span>
           </div>
@@ -214,7 +217,6 @@
           <div class="install-row">
             <span id="installAppText" class="install-app-text"></span>
             <code id="installAppPath" class="code-path hidden"></code>
-            <button id="installAppBtn" class="btn btn-grad hidden" type="button">Install StreamGet</button>
             <button id="uninstallAppBtn" class="btn btn-danger-ghost hidden" type="button">Uninstall</button>
           </div>
           <p id="installAppMsg" class="dim small install-app-msg hidden"></p>

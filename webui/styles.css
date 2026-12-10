@@ -186,6 +186,7 @@ body {
   text-overflow: ellipsis;
   margin-bottom: 8px;
 }
+.side-btns { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .ver-chip {
   margin-top: 12px;
   font-size: 12px;

@@ -122,7 +122,7 @@ function demoSnapshot() {
     ],
     install: { running: false, percent: null, message: "", error: null, done: false },
     update: { available: true, checking: false, current: "2.2.0", latest: "2.3.0", url: "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest", notes: "## StreamGet v2.3.0\n- Added update checker\n- Install to Windows apps list", assets: ["StreamGet.exe", "StreamGet_Linux.deb"], error: null },
-    install_info: { platform: "win32", installed: false, can_install: true, location: "C:\\Users\\Demo\\AppData\\Local\\Programs\\StreamGet", running_from: "C:\\Users\\Demo\\Downloads\\StreamGet.exe" },
+    install_info: { platform: "win32", installed: true, can_install: true, location: "C:\\Users\\Demo\\AppData\\Local\\Programs\\StreamGet", running_from: "C:\\Users\\Demo\\Downloads\\StreamGet.exe" },
     webview2: null,
     counts: { active: 2, completed: 1, failed: 0, queued: 1 },
   };
@@ -545,9 +545,9 @@ function renderUpdates(snap) {
   const u = currentUpdate(snap);
   if (!sigChanged("updates", { u, done: updateCheckDone })) return;
   $("updateCurrent").textContent = `Current version: v${u.current}`;
-  const checkBtn = $("checkUpdatesBtn");
+  const checkBtn = $("sideCheckUpdatesBtn");
   checkBtn.disabled = u.checking;
-  checkBtn.textContent = u.checking ? "Checking…" : "Check for updates";
+  checkBtn.textContent = u.checking ? "Checking…" : "Check updates";
   $("openReleaseBtn").classList.toggle("hidden", !u.available);
   const status = $("updateStatus");
   let statusText = "";
@@ -573,6 +573,7 @@ function currentInstallInfo(snap) {
     platform: String(ii.platform || ""),
     installed: Boolean(ii.installed),
     can_install: Boolean(ii.can_install),
+    auto: Boolean(ii.auto),
     location: String(ii.location || ""),
     running_from: String(ii.running_from || ""),
   };
@@ -597,14 +598,14 @@ function showInstallAppMsg(text) {
 
 function renderInstallApp(snap) {
   const ii = currentInstallInfo(snap);
-  const isWin = ii.platform.startsWith("win");
-  $("installAppPanel").classList.toggle("hidden", !isWin);
-  if (!isWin) return;
+  /* Install happens automatically on Windows startup — this panel is
+     status-only (plus Uninstall when already installed). */
+  $("installAppPanel").classList.toggle("hidden", !ii.platform);
+  if (!ii.platform) return;
   if (!sigChanged("installapp", ii)) return;
   disarmUninstall();
   const textEl = $("installAppText");
   const pathEl = $("installAppPath");
-  const installBtn = $("installAppBtn");
   const uninstallBtn = $("uninstallAppBtn");
   if (ii.installed) {
     textEl.textContent = "Installed for this user at:";
@@ -612,21 +613,18 @@ function renderInstallApp(snap) {
     pathEl.textContent = ii.location;
     pathEl.title = ii.location;
     pathEl.classList.toggle("hidden", !ii.location);
-    installBtn.classList.add("hidden");
     uninstallBtn.classList.remove("hidden");
-  } else if (ii.can_install) {
-    textEl.textContent = "Install StreamGet into your Start Menu and Apps list. It keeps working even if you delete the downloaded file.";
-    textEl.classList.remove("dim");
-    pathEl.textContent = "";
-    pathEl.classList.add("hidden");
-    installBtn.classList.remove("hidden");
-    uninstallBtn.classList.add("hidden");
-  } else {
-    textEl.textContent = `Running from: ${ii.running_from}`;
+  } else if (ii.platform.startsWith("win")) {
+    textEl.textContent = "StreamGet installs automatically on next start.";
     textEl.classList.add("dim");
     pathEl.textContent = "";
     pathEl.classList.add("hidden");
-    installBtn.classList.add("hidden");
+    uninstallBtn.classList.add("hidden");
+  } else {
+    textEl.textContent = "Managed by your package manager (streamget).";
+    textEl.classList.add("dim");
+    pathEl.textContent = "";
+    pathEl.classList.add("hidden");
     uninstallBtn.classList.add("hidden");
   }
 }
@@ -961,6 +959,7 @@ async function openReleasePage(url) {
 
 async function doCheckUpdates() {
   if (updateChecking) return;
+  if (snapshot && snapshot.update && snapshot.update.checking) return;
   const a = api();
   if (!a || demo || typeof a.check_updates !== "function") {
     showToast("Demo mode — update check is unavailable here.");
@@ -972,12 +971,21 @@ async function doCheckUpdates() {
     const result = await a.check_updates();
     if (result) updateOverride = normalizeUpdate(result, snapshot);
     updateCheckDone = true;
+    await refreshNow();
+    if (result && result.available) {
+      openUpdateModal(updateOverride || result);
+    } else if (result && result.error) {
+      showToast(shorten(`Update check failed: ${result.error}`, 90), true);
+    } else if (result) {
+      showToast("You are up to date.");
+    } else {
+      showToast("Update check failed: no response.", true);
+    }
   } catch (e) {
-    updateOverride = normalizeUpdate(
-      { available: false, error: String(e && e.message ? e.message : e) || "Could not check for updates." },
-      snapshot
-    );
+    const msg = String(e && e.message ? e.message : e) || "Could not check for updates.";
+    updateOverride = normalizeUpdate({ available: false, error: msg }, snapshot);
     updateCheckDone = true;
+    showToast(shorten(`Update check failed: ${msg}`, 90), true);
   } finally {
     updateChecking = false;
     if (snapshot) renderUpdates(snapshot);
@@ -1018,38 +1026,6 @@ async function bootUpdateCheck() {
     updateChecking = false;
     if (snapshot) renderUpdates(snapshot);
   }
-}
-
-async function doInstallApp() {
-  const a = api();
-  if (!a || demo || typeof a.install_to_apps !== "function") {
-    showToast("Demo mode — install is unavailable here.");
-    return;
-  }
-  const btn = $("installAppBtn");
-  btn.disabled = true;
-  try {
-    const res = await a.install_to_apps();
-    if (res && res.error) {
-      showToast(res.error, true);
-    } else if (res && res.ok === false) {
-      showToast("Install failed.", true);
-    } else if (res && res.already) {
-      showToast("StreamGet is already installed.");
-      await refreshNow();
-      return;
-    } else if (res && res.ok) {
-      showInstallAppMsg("Installed. StreamGet will reopen from its new location…");
-      try {
-        await a.close_app();
-      } catch (e) { /* closing is best-effort */ }
-      return;
-    }
-  } catch (e) {
-    showToast(String(e && e.message ? e.message : e), true);
-  }
-  btn.disabled = false;
-  refreshNow();
 }
 
 async function doUninstallApp() {
@@ -1252,9 +1228,10 @@ function bindControls() {
   });
 
   $("openLogsBtn").addEventListener("click", openLogs);
+  $("openLogsSideBtn").addEventListener("click", openLogs);
   $("logsCloseBtn").addEventListener("click", closeLogs);
   $("logsCloseX").addEventListener("click", closeLogs);
-  $("checkUpdatesBtn").addEventListener("click", doCheckUpdates);
+  $("sideCheckUpdatesBtn").addEventListener("click", doCheckUpdates);
   $("openReleaseBtn").addEventListener("click", () => openReleasePage());
   $("updateCloseX").addEventListener("click", closeUpdateModal);
   $("updateLaterBtn").addEventListener("click", dismissUpdateModal);
@@ -1265,7 +1242,6 @@ function bindControls() {
   $("updateModal").addEventListener("click", (e) => {
     if (e.target === $("updateModal")) closeUpdateModal();
   });
-  $("installAppBtn").addEventListener("click", doInstallApp);
   $("uninstallAppBtn").addEventListener("click", doUninstallApp);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && logsOpen) closeLogs();

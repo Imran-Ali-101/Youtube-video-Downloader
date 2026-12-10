@@ -285,6 +285,15 @@ def launch() -> int:
 
     api = Api()
     try:
+        install_result = api.auto_install_if_needed()
+        if install_result and not install_result.get("skipped"):
+            api._log(f"Auto-install: {install_result}")
+    except Exception as exc:
+        try:
+            api._log(f"Auto-install failed: {exc}")
+        except Exception:
+            print(f"Auto-install failed: {exc}", file=sys.stderr)
+    try:
         api.start_dep_check()
     except Exception:
         pass

@@ -15,9 +15,11 @@ from web_api import (
     _compare_versions,
     _fmt_duration,
     _is_playlist_url,
+    _needs_replace,
     _parse_info_output,
     _parse_version_text,
     _release_from_json,
+    _shortcut_ps,
 )
 
 
@@ -264,3 +266,171 @@ def test_open_url_whitelist(api, monkeypatch):
     assert "error" in bad
     assert bad["error"] == "URL not allowed."
     assert len(opened) == 1
+
+
+# ---------------------------------------------------------------------------
+# Auto-install helpers (v2.5)
+# ---------------------------------------------------------------------------
+
+def test_shortcut_ps_targets_installed_exe(tmp_path):
+    lnk = tmp_path / "StreamGet.lnk"
+    target = tmp_path / "Programs" / "StreamGet" / "StreamGet.exe"
+    src = tmp_path / "Downloads" / "StreamGet (1).exe"  # simulated downloaded file
+    ps = _shortcut_ps(lnk, target)
+    assert str(target) in ps
+    assert f'$s.TargetPath = "{target}"' in ps
+    assert f'$s.WorkingDirectory = "{target.parent}"' in ps
+    assert f'$s.IconLocation = "{target}"' in ps
+    # The downloaded source path must never appear in the shortcut script.
+    assert str(src) not in ps
+
+
+def test_needs_replace(tmp_path):
+    src = tmp_path / "src.exe"
+    dest = tmp_path / "dest.exe"
+    src.write_bytes(b"new")
+    # dest missing -> True
+    assert _needs_replace(src, dest) is True
+
+    dest.write_bytes(b"old")
+    # Make src newer by >2s -> True
+    os.utime(dest, (1000, 1000))
+    os.utime(src, (2000, 2000))
+    assert _needs_replace(src, dest) is True
+
+    # Equal mtimes -> False
+    os.utime(src, (1000, 1000))
+    os.utime(dest, (1000, 1000))
+    assert _needs_replace(src, dest) is False
+
+    # src older than dest -> False
+    os.utime(src, (1000, 1000))
+    os.utime(dest, (2000, 2000))
+    assert _needs_replace(src, dest) is False
+
+
+def test_auto_install_non_windows_skips(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    result = api.auto_install_if_needed()
+    assert result["installed"] is False
+    assert result["skipped"] is True
+
+
+def _make_fake_winreg():
+    import types
+
+    store = {}
+
+    class FakeKey:
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    def CreateKey(root, subkey):
+        store.setdefault(("create", root, subkey), {})
+        return FakeKey(("create", root, subkey))
+
+    def OpenKey(root, subkey):
+        key = ("create", root, subkey)
+        if key not in store:
+            raise FileNotFoundError(subkey)
+        return FakeKey(key)
+
+    def SetValueEx(key, name, reserved, typ, value):
+        store.setdefault(key.name, {})[name] = (typ, value)
+
+    def DeleteKey(root, subkey):
+        key = ("create", root, subkey)
+        if key in store:
+            del store[key]
+        else:
+            raise FileNotFoundError(subkey)
+
+    mod = types.SimpleNamespace(
+        HKEY_CURRENT_USER=0x80000001,
+        REG_SZ=1,
+        REG_DWORD=4,
+        CreateKey=CreateKey,
+        OpenKey=OpenKey,
+        SetValueEx=SetValueEx,
+        DeleteKey=DeleteKey,
+        _store=store,
+    )
+    return mod
+
+
+def test_auto_install_flow_windows_fake(api, monkeypatch, tmp_path):
+    # Simulate a Windows frozen build running from a downloaded exe.
+    local = tmp_path / "LocalAppData"
+    roaming = tmp_path / "AppData"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(roaming))
+
+    src = tmp_path / "Downloads" / "StreamGet.exe"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"fake-exe-binary")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(src))
+
+    # Record powershell commands.
+    ps_calls = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if isinstance(cmd, list) and cmd and "powershell" in str(cmd[0]).lower():
+            ps_calls.append(cmd)
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+
+    fake_winreg = _make_fake_winreg()
+    monkeypatch.setitem(sys.modules, "winreg", fake_winreg)
+
+    result = api.auto_install_if_needed()
+    assert result.get("installed") is True
+    assert result.get("updated") is True
+
+    dest = local / "Programs" / "StreamGet" / "StreamGet.exe"
+    assert dest.exists()
+    assert dest.read_bytes() == b"fake-exe-binary"
+
+    # Shortcut command must target the installed dest, not the downloaded src.
+    assert len(ps_calls) >= 1
+    ps_script = ps_calls[-1][-1]  # -Command argument
+    assert str(dest) in ps_script
+    assert f'TargetPath = "{dest}"' in ps_script
+    assert str(src) not in ps_script
+
+    # Registry was written with DisplayVersion and UninstallString pointing at dest.
+    # Find the SetValueEx store for the uninstall key.
+    reg_values = {}
+    for k, v in fake_winreg._store.items():
+        if isinstance(v, dict):
+            reg_values.update(v)
+    assert reg_values["DisplayVersion"][1] == app_paths.APP_VERSION
+    assert str(dest) in reg_values["UninstallString"][1]
+    assert str(dest) in reg_values["DisplayIcon"][1]
+
+    # Second call with older src (simulate running same downloaded exe again): no recopy.
+    os.utime(src, (1000, 1000))
+    os.utime(dest, (2000, 2000))
+    first_mtime = dest.stat().st_mtime
+    ps_calls.clear()
+    result2 = api.auto_install_if_needed()
+    assert result2.get("installed") is True
+    assert result2.get("updated") is False
+    assert dest.stat().st_mtime == first_mtime
+    # No new copy happened (dest unchanged); shortcut may be refreshed only on heal,
+    # but the key assertion is the dest was not recopied.
+    assert dest.read_bytes() == b"fake-exe-binary"
