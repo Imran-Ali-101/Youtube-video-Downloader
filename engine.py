@@ -209,6 +209,7 @@ def build_command(req: DownloadRequest) -> list[str]:
     cmd = list(req.ytdlp_cmd) + [
         "--newline",
         "--no-color",
+        "--progress",
         "-o",
         str(req.save_dir / "%(title).150s (%(height)sp).%(ext)s"),
         "--print",

@@ -213,6 +213,7 @@ class TestBuildCommand:
         assert cmd[0] == "yt-dlp"
         assert "--newline" in cmd
         assert "--no-color" in cmd
+        assert "--progress" in cmd
         # output template
         o_idx = cmd.index("-o")
         assert cmd[o_idx + 1] == str(tmp_path / "%(title).150s (%(height)sp).%(ext)s")

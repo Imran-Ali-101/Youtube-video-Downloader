@@ -560,11 +560,41 @@ async function refreshNow() {
 
 /* ---------------- Preview card / fetch ---------------- */
 
+/* The Playlist Range controls are flat siblings inside .mode-row in
+   index.html (divider, #rangeLabel, Start label/input, Stop label/input)
+   with no wrapper element, so tag them once with .range-ctl and toggle
+   their display instead of touching the HTML. */
+function collectRangeControls() {
+  if (document.querySelector(".range-ctl")) return;
+  const start = $("rangeStart");
+  const end = $("rangeEnd");
+  const label = $("rangeLabel");
+  const divider = label ? label.previousElementSibling : null;
+  [
+    divider,
+    label,
+    start ? start.previousElementSibling : null,
+    start,
+    end ? end.previousElementSibling : null,
+    end,
+  ]
+    .filter(Boolean)
+    .forEach((el) => el.classList.add("range-ctl"));
+}
+
+function updateModeVisibility() {
+  collectRangeControls();
+  const isVideo = $("modeSelect").value !== "playlist";
+  document.querySelectorAll(".range-ctl").forEach((el) => {
+    el.style.display = isVideo ? "none" : "";
+  });
+}
+
 function syncMode() {
   const isPlaylist = $("modeSelect").value === "playlist";
   $("rangeStart").disabled = !isPlaylist;
   $("rangeEnd").disabled = !isPlaylist;
-  document.querySelector(".mode-row").classList.toggle("dimmed", !isPlaylist);
+  updateModeVisibility();
   updateDownloadLabel();
 }
 
@@ -672,8 +702,8 @@ async function doDownload() {
     quality: $("qualitySelect").value,
     container: $("formatSelect").value,
     mode: $("modeSelect").value,
-    start: $("rangeStart").value || null,
-    end: $("rangeEnd").value || null,
+    start: $("modeSelect").value === "playlist" ? $("rangeStart").value || null : null,
+    end: $("modeSelect").value === "playlist" ? $("rangeEnd").value || null : null,
     save_dir: (snapshot && snapshot.config && snapshot.config.last_folder) || "",
     open_after: $("openAfter").checked,
     embed_thumbnail: $("embedThumb").checked,
