@@ -246,7 +246,18 @@ def _run_bootstrap() -> bool:
 def _webui_index_path() -> Path:
     base = getattr(sys, "_MEIPASS", None)
     root = Path(base) if base else Path(__file__).resolve().parent
-    return root / "webui" / "index.html"
+    nested = root / "webui" / "index.html"
+    if nested.exists():
+        return nested
+    # PyInstaller --add-data "webui:." (CI uses "webui;.") flattens the folder
+    # contents to the bundle root, so index.html sits beside app.js/styles.css
+    # in _MEIPASS rather than under webui/. Fall back to that frozen layout;
+    # otherwise report the canonical nested path (missing-asset diagnostic).
+    if base:
+        flattened = root / "index.html"
+        if flattened.exists():
+            return flattened
+    return nested
 
 
 def launch() -> int:
@@ -279,9 +290,20 @@ def launch() -> int:
         pass
 
     index_path = _webui_index_path()
+    if not index_path.exists():
+        error_html = f"""<html><body style="font-family: sans-serif; padding: 24px;">
+        <h2>StreamGet could not find its interface files</h2>
+        <p>Expected: <code>{index_path}</code></p>
+        <p>Reinstall StreamGet, or report this message including the path above.</p>
+        </body></html>"""
+        window = webview.create_window("StreamGet", html=error_html, width=720, height=320)
+        api.set_window(window)
+        webview.start()
+        return 1
+    # local path (not file URI) so pywebview serves webui/ over its internal HTTP server; relative css/js load reliably on WebView2
     window = webview.create_window(
         "StreamGet",
-        url=index_path.as_uri(),
+        url=str(index_path),
         js_api=api,
         width=1180,
         height=760,
@@ -309,6 +331,11 @@ def _run_self_test(result_path: Path | None = None) -> int:
         except Exception as exc:
             failed.append(f"{name}: {exc}")
 
+    index_path = _webui_index_path()
+    webui_ok = index_path.is_file()
+    if not webui_ok:
+        failed.append(f"webui asset missing: {index_path}")
+
     # Informational only: webview may be unavailable in a thin/frozen build without
     # the managed libs folder present; that is not a self-test failure.
     webview_present = False
@@ -323,6 +350,7 @@ def _run_self_test(result_path: Path | None = None) -> int:
         "ok": not failed,
         "failed": failed,
         "webview_present": webview_present,
+        "webui_index": webui_ok,
         "modules_checked": len(runtime_imports.MODULES),
     }
     out = result_path or (Path.cwd() / "selftest-result.json")
@@ -332,7 +360,7 @@ def _run_self_test(result_path: Path | None = None) -> int:
         pass
     # Also print a short summary for CI logs.
     status = "OK" if not failed else "FAILED"
-    print(f"SELFTEST {status}: {len(runtime_imports.MODULES)} modules checked, {len(failed)} failed, webview_present={webview_present}")
+    print(f"SELFTEST {status}: {len(runtime_imports.MODULES)} modules checked, {len(failed)} failed, webview_present={webview_present}, webui_index={webui_ok}")
     for item in failed:
         print(f"  - {item}")
     return 0 if not failed else 1
