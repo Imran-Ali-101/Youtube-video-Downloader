@@ -525,6 +525,7 @@ class Api:
             "open_after": bool(cfg.get("open_after", False)),
             "embed_thumbnail": bool(cfg.get("embed_thumbnail", False)),
             "embed_subtitles": bool(cfg.get("embed_subtitles", False)),
+            "onboarded": bool(cfg.get("onboarded", False)),
         }
 
     @staticmethod
@@ -1314,6 +1315,14 @@ class Api:
                 self.config = {**self.config, "theme": clean}
         return clean
 
+    def finish_onboarding(self) -> dict:
+        with self.lock:
+            try:
+                self.config = update_config(onboarded=True)
+            except Exception:
+                self.config = {**self.config, "onboarded": True}
+        return {"ok": True, "onboarded": True}
+
     def save_settings(self, payload: dict):
         if not isinstance(payload, dict):
             return {"error": "Invalid settings."}
@@ -1418,6 +1427,36 @@ class Api:
         def worker() -> None:
             error_text: str | None = None
             try:
+                # 0. Install pywebview stack if missing.
+                if not deps.webview_available():
+                    cb(None, "Installing interface libraries…")
+                    deps.install_webview_stack(cb, cancel_event.is_set)
+
+                # 1. Windows only: install Python via winget if not on PATH.
+                if sys.platform.startswith("win"):
+                    if shutil.which("python") is None and shutil.which("python3") is None:
+                        cb(None, "Python not found on PATH. Installing Python via winget…")
+                        winget_cmd = _winget_python_ps()
+                        proc = subprocess.Popen(
+                            ["powershell", "-NoProfile", "-NonInteractive", "-Command", winget_cmd],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            **subprocess_no_window(),
+                        )
+                        rc = None
+                        try:
+                            if proc.stdout is not None:
+                                for line in proc.stdout:
+                                    cb(None, line)
+                                    self._console_append(line)
+                        finally:
+                            rc = proc.wait()
+                        if rc != 0:
+                            raise RuntimeError(f"Python install failed (winget exit {rc}).")
+
                 current_report = report
                 if current_report is None:
                     current_report = deps.check_dependencies()

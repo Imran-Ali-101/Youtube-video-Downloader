@@ -643,3 +643,146 @@ def test_install_python_fake_popen_failure(api, monkeypatch):
     assert "code 1" in state["error"]
     console = api.get_install_console(0)["lines"]
     assert any("code 1" in line for line in console)
+
+
+# ---------------------------------------------------------------------------
+# Onboarding / v3.0 start_install extensions
+# ---------------------------------------------------------------------------
+
+def test_onboarding_config_default_and_finish(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    api = Api()
+    state = api.get_state()
+    assert state["config"]["onboarded"] is False
+    res = api.finish_onboarding()
+    assert res == {"ok": True, "onboarded": True}
+    assert api.get_state()["config"]["onboarded"] is True
+    # persists: new Api reads it
+    api2 = Api()
+    assert api2.get_state()["config"]["onboarded"] is True
+
+
+def test_start_install_installs_webview_stack_when_missing(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: False)
+
+    def fake_install_webview_stack(cb, cancel):
+        calls.append("webview_stack")
+        cb(None, "done webview")
+        # stop the rest of the install from doing real work
+        raise RuntimeError("stop-after-webview")
+
+    monkeypatch.setattr(web_api.deps, "install_webview_stack", fake_install_webview_stack)
+    # prevent python winget path from triggering
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    api.start_install()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not api.install_state.get("running"):
+            break
+        time.sleep(0.05)
+
+    assert calls == ["webview_stack"]
+
+
+def _ready_dep_report():
+    from deps import DependencyReport, DepStatus
+    return DependencyReport(
+        python=DepStatus("python", True, "ok", version="3.12"),
+        tkinter=DepStatus("tkinter", True, "ok"),
+        ffmpeg=DepStatus("ffmpeg", True, "/usr/bin/ffmpeg", version="6.0"),
+        ytdlp=DepStatus("yt-dlp", True, "/usr/bin/yt-dlp", version="2026.01.01"),
+        webview=DepStatus("webview", True, "ok"),
+    )
+
+
+def test_start_install_winget_python_when_missing(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: True)
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = ["line1\n"]
+        def wait(self):
+            return 0
+
+    popen_calls = []
+    def fake_popen(cmd, *a, **k):
+        popen_calls.append(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
+
+    api.start_install()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not api.install_state.get("running"):
+            break
+        time.sleep(0.05)
+
+    console = api.get_install_console(0)["lines"]
+    assert "line1" in console
+    # winget command was invoked
+    assert any("winget install --id Python.Python.3.12" in " ".join(c) for c in popen_calls)
+    # install proceeded to completion
+    assert api.install_state.get("done") is True
+    assert api.install_state.get("error") is None
+
+
+def test_start_install_winget_python_failure(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = ["fail\n"]
+        def wait(self):
+            return 1
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: FakeProc())
+
+    api.start_install()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not api.install_state.get("running"):
+            break
+        time.sleep(0.05)
+
+    assert api.install_state.get("running") is False
+    assert api.install_state.get("done") is False
+    assert "winget exit" in str(api.install_state.get("error"))
+
+
+def test_start_install_skips_winget_when_python_on_path(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: "/usr/bin/python3" if name == "python3" else None)
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: True)
+
+    popen_calls = []
+    def fake_popen(cmd, *a, **k):
+        popen_calls.append(cmd)
+        class P:
+            stdout = []
+            def wait(self):
+                return 0
+        return P()
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
+
+    api.start_install()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if not api.install_state.get("running"):
+            break
+        time.sleep(0.05)
+
+    # No winget Popen should have been called
+    assert not any("winget" in " ".join(str(x) for x in c) for c in popen_calls)

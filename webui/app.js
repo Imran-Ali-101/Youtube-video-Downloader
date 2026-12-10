@@ -47,6 +47,12 @@ let consoleBusy = false;
 let consolePollUntil = 0;
 let advancedBusy = false;
 let consoleDemoCleared = false;
+let welcomeShown = false;
+let welcomeOpen = false;
+let welcomeInstallStarted = false;
+let welcomeStartError = "";
+let welcomeLastMessage = "";
+let welcomeLogLines = [];
 let lastInstallMessage = "";
 const thumbCache = new Map();
 const thumbPending = new Set();
@@ -69,6 +75,7 @@ function demoSnapshot() {
       open_after: false,
       embed_thumbnail: false,
       embed_subtitles: false,
+      onboarded: false,
     },
     deps: {
       python: { name: "python", found: true, detail: "3.11.9", path: "/usr/bin/python3", version: "3.11.9" },
@@ -126,6 +133,7 @@ function demoSnapshot() {
       },
     ],
     install: { running: false, percent: null, message: "", error: null, done: false },
+    install_state: { running: false, percent: 100, message: "All tools ready.", error: null, done: true },
     install_console: { running: true, command: "winget install --id Python.Python.3.12 ...", done: false, error: null },
     console_demo_lines: [
       "$ winget install --id Python.Python.3.12 --exact --silent",
@@ -371,6 +379,11 @@ function renderBadges(snap) {
   setBadge("badgePlaylists", playlistCount);
 }
 
+/* Install progress lives at snapshot.install_state (legacy key: install). */
+function installStateOf(snap) {
+  return (snap && (snap.install_state || snap.install)) || {};
+}
+
 function renderStatusbar(snap) {
   const items = snap.items || [];
   const activeItem = items.find((i) => i.status === "downloading") || items.find((i) => i.status === "paused");
@@ -378,7 +391,7 @@ function renderStatusbar(snap) {
   const statusEl = $("engineStatus");
   let dotClass = "dot";
   let statusText = "Engine Status: Ready";
-  if (snap.install && snap.install.running) {
+  if (installStateOf(snap).running) {
     dotClass = "dot busy";
     statusText = "Engine Status: Installing tools…";
   } else if (activeItem && activeItem.status === "paused") {
@@ -474,7 +487,7 @@ function depDetail(dep) {
 }
 
 function renderDeps(snap) {
-  const install = snap.install || {};
+  const install = installStateOf(snap);
   const sigKey = {
     deps: snap.deps, checking: snap.deps_checking, webview2: snap.webview2,
     install: { running: install.running, percent: install.percent, error: install.error, done: install.done },
@@ -701,6 +714,136 @@ function renderInstallApp(snap) {
   }
 }
 
+/* ---------------- Welcome (first-run onboarding) ---------------- */
+
+function depIsReady(dep) {
+  return Boolean(dep && dep.found && String(dep.version || "").trim());
+}
+
+function welcomeDepsOf(snap) {
+  const deps = (snap && snap.deps) || null;
+  return [
+    ["Python", deps && deps.python],
+    ["Interface", deps && deps.webview],
+    ["yt-dlp", deps && deps.ytdlp],
+    ["ffmpeg", deps && deps.ffmpeg],
+  ];
+}
+
+function renderWelcome(snap) {
+  if (!welcomeOpen || !snap) return;
+  const w = installStateOf(snap);
+  const rows = welcomeDepsOf(snap);
+  const allReady = rows.every(([, dep]) => depIsReady(dep));
+  if (sigChanged("welcomedeeps", rows.map(([, dep]) => dep || null))) {
+    $("welcomeChecklist").innerHTML = rows
+      .map(
+        ([label, dep]) =>
+          `<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (dep.version || dep.detail || "") : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`
+      )
+      .join("");
+  }
+  const msg = w.message || "";
+  if (msg && msg !== welcomeLastMessage) {
+    welcomeLastMessage = msg;
+    welcomeLogLines.push(msg);
+    if (welcomeLogLines.length > 6) welcomeLogLines = welcomeLogLines.slice(-6);
+    const logEl = $("welcomeLog");
+    logEl.textContent = welcomeLogLines.join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  const bar = $("welcomeBar");
+  if (w.percent == null) {
+    bar.classList.toggle("indeterminate", Boolean(w.running));
+    bar.style.width = w.done ? "100%" : "0%";
+  } else {
+    bar.classList.remove("indeterminate");
+    bar.style.width = `${Math.max(0, Math.min(100, w.percent))}%`;
+  }
+  const statusEl = $("welcomeStatus");
+  let statusText = "";
+  let statusKind = "";
+  if (w.error) {
+    statusText = String(w.error);
+    statusKind = "err";
+  } else if (welcomeStartError) {
+    statusText = welcomeStartError;
+    statusKind = "err";
+  } else if (w.running) {
+    statusText = msg || "Installing…";
+    statusKind = "warn";
+  } else if (w.done || allReady) {
+    statusText = "All set.";
+    statusKind = "ok";
+  } else if (msg) {
+    statusText = msg;
+  }
+  statusEl.textContent = statusText;
+  statusEl.className = "welcome-status dim" + (statusKind ? " " + statusKind : "");
+  statusEl.title = statusText;
+  $("welcomeCancelBtn").classList.toggle("hidden", !w.running);
+  const canContinue = allReady || Boolean(w.error) || Boolean(w.done) || Boolean(welcomeStartError);
+  $("welcomeContinueBtn").disabled = Boolean(w.running) || !canContinue;
+  if (!welcomeInstallStarted && !demo && snap.deps && !w.running && !w.done && !w.error && !allReady) {
+    welcomeInstallStarted = true;
+    startWelcomeInstall();
+  }
+}
+
+async function startWelcomeInstall() {
+  const a = api();
+  if (!a || typeof a.start_install !== "function") return;
+  try {
+    const res = await a.start_install();
+    welcomeStartError = res && res.error ? String(res.error) : "";
+  } catch (e) {
+    welcomeStartError = String(e && e.message ? e.message : e);
+  }
+  if (snapshot) renderWelcome(snapshot);
+}
+
+function openWelcomeModal() {
+  if (welcomeOpen) return;
+  welcomeOpen = true;
+  welcomeShown = true;
+  welcomeInstallStarted = false;
+  welcomeStartError = "";
+  welcomeLastMessage = "";
+  welcomeLogLines = [];
+  $("welcomeLog").textContent = "";
+  $("welcomeModal").classList.remove("hidden");
+  if (snapshot) renderWelcome(snapshot);
+}
+
+function closeWelcomeModal() {
+  welcomeOpen = false;
+  $("welcomeModal").classList.add("hidden");
+}
+
+async function finishWelcome() {
+  const a = api();
+  if (a && !demo && typeof a.finish_onboarding === "function") {
+    try {
+      await a.finish_onboarding();
+    } catch (e) { /* hide anyway; the flag re-checks next boot */ }
+  }
+  closeWelcomeModal();
+  refreshNow();
+}
+
+async function cancelWelcomeInstall() {
+  const a = api();
+  if (!a || demo) return;
+  try {
+    await a.cancel_install();
+  } catch (e) { /* poll refreshes */ }
+}
+
+function maybeShowWelcome() {
+  if (welcomeShown || demo || !snapshot) return;
+  if (snapshot.config && snapshot.config.onboarded === false) openWelcomeModal();
+}
+
 function syncSettingsInputs(snap) {
   const cfg = snap.config || {};
   const active = document.activeElement;
@@ -736,6 +879,7 @@ function renderDynamic(snap, force) {
   renderHistory(snap);
   renderDeps(snap);
   renderAdvanced(snap);
+  renderWelcome(snap);
   renderUpdates(snap);
   renderInstallApp(snap);
   if (currentPage === "settings") syncSettingsInputs(snap);
@@ -1399,6 +1543,11 @@ function bindControls() {
   $("updateModal").addEventListener("click", (e) => {
     if (e.target === $("updateModal")) closeUpdateModal();
   });
+  /* Welcome modal: Esc deliberately does not close it (onboarding) — only
+     the Skip/Continue buttons dismiss it (see finishWelcome). */
+  $("welcomeContinueBtn").addEventListener("click", finishWelcome);
+  $("welcomeSkipBtn").addEventListener("click", finishWelcome);
+  $("welcomeCancelBtn").addEventListener("click", cancelWelcomeInstall);
   $("uninstallAppBtn").addEventListener("click", doUninstallApp);
   $("repairToolsBtn").addEventListener("click", () => startAdvancedAction("repair_tools"));
   $("installPythonBtn").addEventListener("click", () => startAdvancedAction("install_python"));
@@ -1528,6 +1677,7 @@ async function startReal() {
   else if (snapshot && snapshot.config) applyTheme(snapshot.config.theme);
   syncPreviewDefaults(snapshot);
   renderDynamic(snapshot, true);
+  maybeShowWelcome();
   bootUpdateCheck();
   setInterval(async () => {
     if (pollBusy || demo) return;
@@ -1569,7 +1719,8 @@ function startDemo() {
   });
   /* Demo-only QA hook for headless screenshots (startDemo never runs in the
      real app): ?page=settings opens that page, ?modal=update opens the
-     update modal; the page may also be given as ?demo=settings. */
+     update modal, ?welcome=1 opens the onboarding modal; the page may
+     also be given as ?demo=settings. */
   try {
     const params = new URLSearchParams(location.search);
     const demoPage = params.get("demo");
@@ -1578,6 +1729,7 @@ function startDemo() {
       showPage(page);
     }
     if (params.get("modal") === "update") openUpdateModal();
+    if (params.get("welcome") === "1") openWelcomeModal();
   } catch (e) { /* ignore */ }
 }
 
