@@ -52,6 +52,11 @@ jobs:
           name: StreamGet-Windows-exe
           path: dist/StreamGet.exe
 
+      - name: Read app version
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'import app_paths; print(app_paths.APP_VERSION)')" >> "$GITHUB_OUTPUT"
+
       - name: Add EXE to release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -61,7 +66,7 @@ jobs:
           files: dist/StreamGet.exe
           token: ${{ github.token }}
           body: |
-            ## StreamGet v2.2
+            ## StreamGet v${{ steps.ver.outputs.version }}
 
             ### Windows
             - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer. On first launch it creates a StreamGet shortcut on the Desktop (which can be deleted; no administrator rights are needed).
@@ -231,6 +236,11 @@ jobs:
           name: StreamGet-Linux-deb
           path: StreamGet_Linux.deb
 
+      - name: Read app version
+        id: ver
+        shell: bash
+        run: echo "version=$(python -c 'import app_paths; print(app_paths.APP_VERSION)')" >> "$GITHUB_OUTPUT"
+
       - name: Add deb to release
         if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
@@ -240,7 +250,7 @@ jobs:
           files: StreamGet_Linux.deb
           token: ${{ github.token }}
           body: |
-            ## StreamGet v2.2
+            ## StreamGet v${{ steps.ver.outputs.version }}
 
             ### Windows
             - **StreamGet.exe** is a direct portable executable. Double-click it to run; there is no installer. On first launch it creates a StreamGet shortcut on the Desktop (which can be deleted; no administrator rights are needed).

@@ -35,6 +35,13 @@ let logsTimer = null;
 let toastTimer = null;
 let clearArmed = false;
 let clearTimer = null;
+let updateChecking = false;
+let updateCheckDone = false;
+let bootUpdateChecked = false;
+let updateOverride = null;
+let updateOpen = false;
+let uninstallArmed = false;
+let uninstallTimer = null;
 let lastInstallMessage = "";
 const thumbCache = new Map();
 const thumbPending = new Set();
@@ -114,6 +121,8 @@ function demoSnapshot() {
       },
     ],
     install: { running: false, percent: null, message: "", error: null, done: false },
+    update: { available: true, checking: false, current: "2.2.0", latest: "2.3.0", url: "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest", notes: "## StreamGet v2.3.0\n- Added update checker\n- Install to Windows apps list", assets: ["StreamGet.exe", "StreamGet_Linux.deb"], error: null },
+    install_info: { platform: "win32", installed: false, can_install: true, location: "C:\\Users\\Demo\\AppData\\Local\\Programs\\StreamGet", running_from: "C:\\Users\\Demo\\Downloads\\StreamGet.exe" },
     webview2: null,
     counts: { active: 2, completed: 1, failed: 0, queued: 1 },
   };
@@ -506,6 +515,122 @@ function renderDeps(snap) {
   }
 }
 
+/* ---------------- Updates / Install StreamGet ---------------- */
+
+const DEFAULT_UPDATE_URL = "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest";
+
+function normalizeUpdate(u, snap) {
+  u = u || {};
+  return {
+    available: Boolean(u.available),
+    checking: Boolean(u.checking),
+    current: u.current || (snap && snap.app_version) || "2.2.0",
+    latest: u.latest || null,
+    url: u.url || DEFAULT_UPDATE_URL,
+    notes: u.notes || "",
+    assets: Array.isArray(u.assets) ? u.assets : [],
+    error: u.error || null,
+  };
+}
+
+function currentUpdate(snap) {
+  const base = updateOverride
+    ? normalizeUpdate(updateOverride, snap)
+    : normalizeUpdate((snap && snap.update) || {}, snap);
+  base.checking = base.checking || updateChecking;
+  return base;
+}
+
+function renderUpdates(snap) {
+  const u = currentUpdate(snap);
+  if (!sigChanged("updates", { u, done: updateCheckDone })) return;
+  $("updateCurrent").textContent = `Current version: v${u.current}`;
+  const checkBtn = $("checkUpdatesBtn");
+  checkBtn.disabled = u.checking;
+  checkBtn.textContent = u.checking ? "Checking…" : "Check for updates";
+  $("openReleaseBtn").classList.toggle("hidden", !u.available);
+  const status = $("updateStatus");
+  let statusText = "";
+  let statusClass = "dim update-status";
+  if (u.error) {
+    statusText = String(u.error);
+    statusClass += " err";
+  } else if (u.available && u.latest) {
+    statusText = `Update available: v${u.latest}`;
+    statusClass += " warn";
+  } else if (updateCheckDone && !u.checking) {
+    statusText = "You are up to date.";
+    statusClass += " ok";
+  }
+  status.textContent = statusText;
+  status.className = statusClass;
+  status.title = statusText;
+}
+
+function currentInstallInfo(snap) {
+  const ii = (snap && snap.install_info) || {};
+  return {
+    platform: String(ii.platform || ""),
+    installed: Boolean(ii.installed),
+    can_install: Boolean(ii.can_install),
+    location: String(ii.location || ""),
+    running_from: String(ii.running_from || ""),
+  };
+}
+
+function disarmUninstall() {
+  uninstallArmed = false;
+  if (uninstallTimer) clearTimeout(uninstallTimer);
+  uninstallTimer = null;
+  const btn = $("uninstallAppBtn");
+  if (btn) {
+    btn.textContent = "Uninstall";
+    btn.classList.remove("btn-armed");
+  }
+}
+
+function showInstallAppMsg(text) {
+  const el = $("installAppMsg");
+  el.textContent = text;
+  el.classList.toggle("hidden", !text);
+}
+
+function renderInstallApp(snap) {
+  const ii = currentInstallInfo(snap);
+  const isWin = ii.platform.startsWith("win");
+  $("installAppPanel").classList.toggle("hidden", !isWin);
+  if (!isWin) return;
+  if (!sigChanged("installapp", ii)) return;
+  disarmUninstall();
+  const textEl = $("installAppText");
+  const pathEl = $("installAppPath");
+  const installBtn = $("installAppBtn");
+  const uninstallBtn = $("uninstallAppBtn");
+  if (ii.installed) {
+    textEl.textContent = "Installed for this user at:";
+    textEl.classList.remove("dim");
+    pathEl.textContent = ii.location;
+    pathEl.title = ii.location;
+    pathEl.classList.toggle("hidden", !ii.location);
+    installBtn.classList.add("hidden");
+    uninstallBtn.classList.remove("hidden");
+  } else if (ii.can_install) {
+    textEl.textContent = "Install StreamGet into your Start Menu and Apps list. It keeps working even if you delete the downloaded file.";
+    textEl.classList.remove("dim");
+    pathEl.textContent = "";
+    pathEl.classList.add("hidden");
+    installBtn.classList.remove("hidden");
+    uninstallBtn.classList.add("hidden");
+  } else {
+    textEl.textContent = `Running from: ${ii.running_from}`;
+    textEl.classList.add("dim");
+    pathEl.textContent = "";
+    pathEl.classList.add("hidden");
+    installBtn.classList.add("hidden");
+    uninstallBtn.classList.add("hidden");
+  }
+}
+
 function syncSettingsInputs(snap) {
   const cfg = snap.config || {};
   const active = document.activeElement;
@@ -540,6 +665,8 @@ function renderDynamic(snap, force) {
   renderPlaylists(snap);
   renderHistory(snap);
   renderDeps(snap);
+  renderUpdates(snap);
+  renderInstallApp(snap);
   if (currentPage === "settings") syncSettingsInputs(snap);
 }
 
@@ -781,6 +908,186 @@ function closeLogs() {
   }
 }
 
+/* ---------------- Updates modal / install app actions ---------------- */
+
+function openUpdateModal(uOpt) {
+  const u = uOpt || currentUpdate(snapshot);
+  if (!u.latest) return;
+  $("updateModalLine").textContent = `StreamGet v${u.latest} is available (you have v${u.current}).`;
+  $("updateNotes").textContent = u.notes || "";
+  const assetsEl = $("updateAssets");
+  if (u.assets && u.assets.length) {
+    assetsEl.textContent = "Assets: " + u.assets.join(", ");
+    assetsEl.classList.remove("hidden");
+  } else {
+    assetsEl.textContent = "";
+    assetsEl.classList.add("hidden");
+  }
+  $("updateModal").classList.remove("hidden");
+  updateOpen = true;
+}
+
+function closeUpdateModal() {
+  updateOpen = false;
+  $("updateModal").classList.add("hidden");
+}
+
+function dismissUpdateModal() {
+  const u = currentUpdate(snapshot);
+  if (u.latest) {
+    try {
+      sessionStorage.setItem("updateDismissed", u.latest);
+    } catch (e) { /* private mode */ }
+  }
+  closeUpdateModal();
+}
+
+async function openReleasePage(url) {
+  const target = url || currentUpdate(snapshot).url;
+  const a = api();
+  if (!a || demo || typeof a.open_url !== "function") {
+    showToast("Demo mode — the release page cannot be opened here.");
+    return null;
+  }
+  try {
+    const res = await a.open_url(target);
+    if (res && res.error) showToast(res.error, true);
+    return res;
+  } catch (e) {
+    showToast(String(e && e.message ? e.message : e), true);
+    return null;
+  }
+}
+
+async function doCheckUpdates() {
+  if (updateChecking) return;
+  const a = api();
+  if (!a || demo || typeof a.check_updates !== "function") {
+    showToast("Demo mode — update check is unavailable here.");
+    return;
+  }
+  updateChecking = true;
+  if (snapshot) renderUpdates(snapshot);
+  try {
+    const result = await a.check_updates();
+    if (result) updateOverride = normalizeUpdate(result, snapshot);
+    updateCheckDone = true;
+  } catch (e) {
+    updateOverride = normalizeUpdate(
+      { available: false, error: String(e && e.message ? e.message : e) || "Could not check for updates." },
+      snapshot
+    );
+    updateCheckDone = true;
+  } finally {
+    updateChecking = false;
+    if (snapshot) renderUpdates(snapshot);
+  }
+}
+
+/* Silent once-per-session check after the first real snapshot: updates the
+   Settings status and offers the modal unless this version was dismissed. */
+async function bootUpdateCheck() {
+  if (bootUpdateChecked || demo) return;
+  bootUpdateChecked = true;
+  const a = api();
+  if (!a || typeof a.check_updates !== "function") return;
+  updateChecking = true;
+  if (snapshot) renderUpdates(snapshot);
+  try {
+    const result = await a.check_updates();
+    if (!result) return;
+    updateOverride = normalizeUpdate(result, snapshot);
+    updateCheckDone = true;
+    if (snapshot) renderUpdates(snapshot);
+    if (updateOverride.available && updateOverride.latest) {
+      let dismissed = null;
+      try {
+        dismissed = sessionStorage.getItem("updateDismissed");
+      } catch (e) { /* private mode */ }
+      if (dismissed !== updateOverride.latest) openUpdateModal(updateOverride);
+    }
+  } catch (e) {
+    /* Offline etc.: status text only, no modal. */
+    updateOverride = normalizeUpdate(
+      { available: false, error: String(e && e.message ? e.message : e) || "Could not check for updates." },
+      snapshot
+    );
+    updateCheckDone = true;
+    if (snapshot) renderUpdates(snapshot);
+  } finally {
+    updateChecking = false;
+    if (snapshot) renderUpdates(snapshot);
+  }
+}
+
+async function doInstallApp() {
+  const a = api();
+  if (!a || demo || typeof a.install_to_apps !== "function") {
+    showToast("Demo mode — install is unavailable here.");
+    return;
+  }
+  const btn = $("installAppBtn");
+  btn.disabled = true;
+  try {
+    const res = await a.install_to_apps();
+    if (res && res.error) {
+      showToast(res.error, true);
+    } else if (res && res.ok === false) {
+      showToast("Install failed.", true);
+    } else if (res && res.already) {
+      showToast("StreamGet is already installed.");
+      await refreshNow();
+      return;
+    } else if (res && res.ok) {
+      showInstallAppMsg("Installed. StreamGet will reopen from its new location…");
+      try {
+        await a.close_app();
+      } catch (e) { /* closing is best-effort */ }
+      return;
+    }
+  } catch (e) {
+    showToast(String(e && e.message ? e.message : e), true);
+  }
+  btn.disabled = false;
+  refreshNow();
+}
+
+async function doUninstallApp() {
+  const btn = $("uninstallAppBtn");
+  if (!uninstallArmed) {
+    uninstallArmed = true;
+    btn.textContent = "Click again to confirm";
+    btn.classList.add("btn-armed");
+    if (uninstallTimer) clearTimeout(uninstallTimer);
+    uninstallTimer = setTimeout(() => {
+      uninstallArmed = false;
+      btn.textContent = "Uninstall";
+      btn.classList.remove("btn-armed");
+    }, 3000);
+    return;
+  }
+  disarmUninstall();
+  const a = api();
+  if (!a || demo || typeof a.uninstall_from_apps !== "function") {
+    showToast("Demo mode — uninstall is unavailable here.");
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await a.uninstall_from_apps();
+    if (res && res.ok) {
+      showToast("StreamGet removed from the apps list.");
+      showInstallAppMsg("You can close this window.");
+    } else {
+      showToast((res && res.error) || "Uninstall failed.", true);
+    }
+  } catch (e) {
+    showToast(String(e && e.message ? e.message : e), true);
+  }
+  btn.disabled = false;
+  refreshNow();
+}
+
 /* ---------------- Static control bindings ---------------- */
 
 function bindControls() {
@@ -947,8 +1254,22 @@ function bindControls() {
   $("openLogsBtn").addEventListener("click", openLogs);
   $("logsCloseBtn").addEventListener("click", closeLogs);
   $("logsCloseX").addEventListener("click", closeLogs);
+  $("checkUpdatesBtn").addEventListener("click", doCheckUpdates);
+  $("openReleaseBtn").addEventListener("click", () => openReleasePage());
+  $("updateCloseX").addEventListener("click", closeUpdateModal);
+  $("updateLaterBtn").addEventListener("click", dismissUpdateModal);
+  $("updateOpenBtn").addEventListener("click", async () => {
+    await openReleasePage();
+    closeUpdateModal();
+  });
+  $("updateModal").addEventListener("click", (e) => {
+    if (e.target === $("updateModal")) closeUpdateModal();
+  });
+  $("installAppBtn").addEventListener("click", doInstallApp);
+  $("uninstallAppBtn").addEventListener("click", doUninstallApp);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && logsOpen) closeLogs();
+    if (e.key === "Escape" && updateOpen) closeUpdateModal();
   });
 
   $("clearHistoryBtn").addEventListener("click", async () => {
@@ -1070,6 +1391,7 @@ async function startReal() {
   else if (snapshot && snapshot.config) applyTheme(snapshot.config.theme);
   syncPreviewDefaults(snapshot);
   renderDynamic(snapshot, true);
+  bootUpdateCheck();
   setInterval(async () => {
     if (pollBusy || demo) return;
     pollBusy = true;
@@ -1106,6 +1428,18 @@ function startDemo() {
     count: null,
     error: null,
   });
+  /* Demo-only QA hook for headless screenshots (startDemo never runs in the
+     real app): ?page=settings opens that page, ?modal=update opens the
+     update modal; the page may also be given as ?demo=settings. */
+  try {
+    const params = new URLSearchParams(location.search);
+    const demoPage = params.get("demo");
+    const page = params.get("page") || (demoPage && demoPage !== "1" ? demoPage : null);
+    if (page && ["downloads", "completed", "playlists", "history", "settings"].includes(page)) {
+      showPage(page);
+    }
+    if (params.get("modal") === "update") openUpdateModal();
+  } catch (e) { /* ignore */ }
 }
 
 function boot() {

@@ -199,6 +199,27 @@
           <pre id="installLog" class="install-log"></pre>
         </div>
 
+        <div class="panel" id="updatePanel">
+          <h3>Updates</h3>
+          <div class="update-row">
+            <span id="updateCurrent" class="update-current">Current version: v—</span>
+            <button id="checkUpdatesBtn" class="btn btn-ghost" type="button">Check for updates</button>
+            <button id="openReleaseBtn" class="btn btn-grad hidden" type="button">Open release page</button>
+            <span id="updateStatus" class="dim update-status" aria-live="polite"></span>
+          </div>
+        </div>
+
+        <div class="panel hidden" id="installAppPanel">
+          <h3>Install StreamGet</h3>
+          <div class="install-row">
+            <span id="installAppText" class="install-app-text"></span>
+            <code id="installAppPath" class="code-path hidden"></code>
+            <button id="installAppBtn" class="btn btn-grad hidden" type="button">Install StreamGet</button>
+            <button id="uninstallAppBtn" class="btn btn-danger-ghost hidden" type="button">Uninstall</button>
+          </div>
+          <p id="installAppMsg" class="dim small install-app-msg hidden"></p>
+        </div>
+
         <div class="panel">
           <h3>Download settings</h3>
           <div class="settings-grid">
@@ -263,6 +284,26 @@
     <pre id="logsPre" class="logs-pre"></pre>
     <div class="modal-foot">
       <button id="logsCloseBtn" class="btn btn-grad" type="button">Close</button>
+    </div>
+  </div>
+</div>
+
+<div id="updateModal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 id="updateModalTitle">Update available</h3>
+      <button id="updateCloseX" class="icon-btn" type="button" aria-label="Close update dialog">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="update-modal-body">
+      <p id="updateModalLine" class="update-modal-line"></p>
+      <pre id="updateNotes" class="update-notes"></pre>
+      <p id="updateAssets" class="dim small update-assets hidden"></p>
+    </div>
+    <div class="modal-foot update-modal-foot">
+      <button id="updateLaterBtn" class="btn btn-ghost" type="button">Later</button>
+      <button id="updateOpenBtn" class="btn btn-grad" type="button">Open release page</button>
     </div>
   </div>
 </div>

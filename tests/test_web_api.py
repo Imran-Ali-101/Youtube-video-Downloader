@@ -8,7 +8,17 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from web_api import Api, _fmt_duration, _is_playlist_url, _parse_info_output
+import app_paths
+import web_api
+from web_api import (
+    Api,
+    _compare_versions,
+    _fmt_duration,
+    _is_playlist_url,
+    _parse_info_output,
+    _parse_version_text,
+    _release_from_json,
+)
 
 
 def test_fmt_duration():
@@ -90,3 +100,167 @@ def test_get_state_shape(api):
         assert key in state["config"]
     for key in ("running", "percent", "message", "error", "done"):
         assert key in state["install"]
+
+
+# ---------------------------------------------------------------------------
+# Update check helpers (Contract A)
+# ---------------------------------------------------------------------------
+
+def test_parse_version_text():
+    assert _parse_version_text("## StreamGet v2.2") == (2, 2)
+    assert _parse_version_text("Version 2.3.1") == (2, 3, 1)
+    assert _parse_version_text("no version here") is None
+    # Single-component "v1" is intentionally not treated as a version (needs major.minor).
+    assert _parse_version_text("v1") is None
+
+
+def test_compare_versions():
+    assert _compare_versions("2.2.0", "2.2") == 0
+    assert _compare_versions("2.2.0", "2.3.0") == -1
+    assert _compare_versions("2.3.1", "2.2.9") == 1
+    # Unparsable input yields 0 (no false positive update).
+    assert _compare_versions("garbage", "2.3.0") == 0
+    assert _compare_versions("2.2.0", "nope") == 0
+
+
+def test_release_from_json_picks_first_real_release():
+    payload = [
+        {"draft": True, "prerelease": False, "name": "draft", "tag_name": "v9.0.0", "body": "## StreamGet v9.0.0", "html_url": "https://example.com/draft", "assets": []},
+        {"draft": False, "prerelease": True, "name": "pre", "tag_name": "v9.0.0-rc1", "body": "## StreamGet v9.0.0-rc1", "html_url": "https://example.com/pre", "assets": []},
+        {"draft": False, "prerelease": False, "name": "Latest", "tag_name": "latest", "body": "## StreamGet v2.3.0\nnotes", "html_url": "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/latest", "assets": [{"name": "StreamGet.exe"}, {"name": "StreamGet_Linux.deb"}]},
+    ]
+    rel = _release_from_json(__import__("json").dumps(payload))
+    assert rel is not None
+    assert rel["version"] == "2.3.0"
+    assert rel["url"] == "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/latest"
+    assert rel["assets"] == ["StreamGet.exe", "StreamGet_Linux.deb"]
+    assert "notes" in rel["notes"]
+
+
+def test_release_from_json_empty():
+    assert _release_from_json("[]") is None
+    assert _release_from_json("") is None
+    assert _release_from_json("not json") is None
+
+
+class _FakeResp:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def test_check_updates_offline(api, monkeypatch):
+    def boom(*args, **kwargs):
+        raise web_api.urllib.error.URLError("offline")
+
+    monkeypatch.setattr(web_api.urllib.request, "urlopen", boom)
+    result = api.check_updates()
+    assert result["available"] is False
+    assert result["checking"] is False
+    assert result["current"] == app_paths.APP_VERSION
+    assert "offline" in (result.get("error") or "")
+    # stored on instance
+    assert api._last_update["available"] is False
+
+
+def _release_json_for(version: str) -> bytes:
+    payload = [
+        {
+            "draft": False,
+            "prerelease": False,
+            "name": f"StreamGet v{version}",
+            "tag_name": "latest",
+            "body": f"## StreamGet v{version}\nRelease notes",
+            "html_url": "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/latest",
+            "assets": [{"name": "StreamGet.exe"}],
+        }
+    ]
+    return __import__("json").dumps(payload).encode("utf-8")
+
+
+def test_check_updates_available_when_newer(api, monkeypatch):
+    monkeypatch.setattr(
+        web_api.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeResp(_release_json_for("99.0")),
+    )
+    result = api.check_updates()
+    assert result["available"] is True
+    assert result["latest"] == "99.0"
+    assert result["current"] == app_paths.APP_VERSION
+    assert result["error"] is None
+    assert result["assets"] == ["StreamGet.exe"]
+
+
+def test_check_updates_not_available_when_equal(api, monkeypatch):
+    monkeypatch.setattr(
+        web_api.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeResp(_release_json_for(app_paths.APP_VERSION)),
+    )
+    result = api.check_updates()
+    assert result["available"] is False
+    assert result["latest"] == app_paths.APP_VERSION
+    assert result["error"] is None
+
+
+def test_get_state_includes_update_and_install_info(api, monkeypatch, tmp_path):
+    # Deterministic install_info: point LOCALAPPDATA at a temp location with no installed exe.
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    state = api.get_state()
+    assert "update" in state
+    assert state["update"]["available"] is False
+    assert state["update"]["current"] == app_paths.APP_VERSION
+    assert "install_info" in state
+    assert isinstance(state["install_info"], dict)
+    assert "platform" in state["install_info"]
+    assert "can_install" in state["install_info"]
+    assert "installed" in state["install_info"]
+
+
+def test_install_info_on_linux_sandbox(api, monkeypatch, tmp_path):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    # Ensure no installed exe exists at the temp location.
+    info = api.install_info()
+    assert info["platform"] == sys.platform
+    assert info["can_install"] is False
+    assert info["installed"] is False
+    assert info["location"].endswith("Programs/StreamGet") or info["location"].endswith("Programs\\StreamGet")
+
+
+def test_install_to_apps_non_win_returns_error(api):
+    # This sandbox is linux; install_to_apps must refuse.
+    if sys.platform.startswith("win"):
+        pytest.skip("non-Windows-only assertion")
+    result = api.install_to_apps()
+    assert result.get("ok") is False
+    assert "Windows" in (result.get("error") or "")
+
+
+def test_open_url_whitelist(api, monkeypatch):
+    opened = []
+
+    def fake_open(url):
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(web_api.webbrowser, "open", fake_open)
+
+    ok = api.open_url("https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest")
+    assert ok == {"ok": True}
+    assert opened == ["https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest"]
+
+    bad = api.open_url("https://example.com/evil")
+    assert "error" in bad
+    assert bad["error"] == "URL not allowed."
+    assert len(opened) == 1

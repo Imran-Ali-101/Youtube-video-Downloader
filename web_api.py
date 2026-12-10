@@ -12,11 +12,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import inspect
+import json
 import os
+import re
+import shutil
 import subprocess
+import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -171,6 +177,132 @@ def _date_label(iso_text: str) -> str:
         return raw[:16].replace("T", " ")
 
 
+# ---------------------------------------------------------------------------
+# Update check (GitHub Releases)
+# ---------------------------------------------------------------------------
+
+UPDATE_REPO = "Imran-Ali-101/Youtube-video-Downloader"
+UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=10"
+UPDATE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
+
+
+def _parse_version_text(text: str) -> tuple[int, ...] | None:
+    """Return a version tuple parsed from text, or None.
+
+    Strategy (kept simple & documented): prefer an explicit 'v'/'version'
+    marker followed by major.minor[.patch...]; otherwise accept the first
+    bare major.minor[.patch] number. Requires at least major.minor so that
+    ambiguous single numbers like 'v1' are not treated as versions.
+    """
+    if not text:
+        return None
+    m = re.search(r"(?i)(?:\bversion\s*|v)(\d+(?:\.\d+){1,3})", text)
+    if not m:
+        m = re.search(r"\b(\d+\.\d+(?:\.\d+)?)\b", text)
+    if not m:
+        return None
+    try:
+        return tuple(int(part) for part in m.group(1).split("."))
+    except Exception:
+        return None
+
+
+def _compare_versions(local: str, remote: str) -> int:
+    """Compare version strings: -1 if local<remote, 0 if equal, 1 if local>remote.
+
+    Tuples are zero-padded to the same length. Unparsable input yields 0.
+    """
+    local_t = _parse_version_text(local)
+    remote_t = _parse_version_text(remote)
+    if local_t is None or remote_t is None:
+        return 0
+    size = max(len(local_t), len(remote_t))
+    local_p = local_t + (0,) * (size - len(local_t))
+    remote_p = remote_t + (0,) * (size - len(remote_t))
+    if local_p < remote_p:
+        return -1
+    if local_p > remote_p:
+        return 1
+    return 0
+
+
+def _release_from_json(text: str) -> dict | None:
+    """Pick the first non-draft, non-prerelease release from a GitHub API JSON list.
+
+    Version is parsed preferring a body heading like '## StreamGet vX.Y.Z',
+    then the release name, then the tag name. Returns None if no valid
+    release with a parseable version is found.
+    """
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(data, list):
+        return None
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("draft") or entry.get("prerelease"):
+            continue
+        body = str(entry.get("body") or "")
+        name = str(entry.get("name") or "")
+        tag = str(entry.get("tag_name") or "")
+        version = None
+        m = re.search(r"(?im)^#+\s*StreamGet\s+v?(\d+(?:\.\d+)+)", body)
+        if m:
+            try:
+                version = ".".join(str(int(p)) for p in m.group(1).split("."))
+            except Exception:
+                version = None
+        if not version:
+            for source in (name, tag, body):
+                parsed = _parse_version_text(source)
+                if parsed is not None:
+                    version = ".".join(str(p) for p in parsed)
+                    break
+        if not version:
+            continue
+        assets_raw = entry.get("assets")
+        assets: list[str] = []
+        if isinstance(assets_raw, list):
+            for asset in assets_raw:
+                if isinstance(asset, dict):
+                    aname = asset.get("name")
+                    if isinstance(aname, str) and aname:
+                        assets.append(aname)
+        url = str(entry.get("html_url") or "") or UPDATE_URL
+        notes = body[:2000]
+        return {
+            "version": version,
+            "url": url,
+            "notes": notes,
+            "assets": assets,
+        }
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Windows "install to apps list" helpers
+# ---------------------------------------------------------------------------
+
+def _install_dir() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "Programs" / "StreamGet"
+
+
+def _installed_exe() -> Path:
+    return _install_dir() / "StreamGet.exe"
+
+
+def _start_menu_lnk() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "StreamGet.lnk"
+
+
+def _uninstall_reg_key() -> str:
+    return r"Software\Microsoft\Windows\CurrentVersion\Uninstall\StreamGet"
+
+
 @dataclass
 class _Item:
     item_id: int
@@ -232,6 +364,7 @@ class Api:
         self._active_engine = None
         self._paused = False
         self._stop_all = False
+        self._last_update: dict[str, Any] | None = None
 
     def set_window(self, window) -> None:
         self._window = window
@@ -361,6 +494,19 @@ class Api:
                 copied.setdefault("thumb_path", "")
                 clean_history.append(copied)
         snapshot["history"] = clean_history
+        snapshot["update"] = self._last_update or {
+            "available": False,
+            "checking": False,
+            "current": APP_VERSION,
+            "latest": None,
+            "url": UPDATE_URL,
+            "notes": "",
+            "error": None,
+        }
+        try:
+            snapshot["install_info"] = self.install_info()
+        except Exception:
+            snapshot["install_info"] = {}
         return snapshot
 
     # ------------------------------------------------------------------
@@ -1233,3 +1379,210 @@ class Api:
     def cancel_install(self) -> None:
         self._install_cancel.set()
         self._log("Cancelling install…")
+
+    # ------------------------------------------------------------------
+    # Update check (GitHub Releases)
+    # ------------------------------------------------------------------
+    def check_updates(self) -> dict:
+        checked_at = datetime.now(timezone.utc).isoformat()
+        headers = {"User-Agent": f"StreamGet/{APP_VERSION}"}
+        req = urllib.request.Request(UPDATE_API, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read()
+            text = raw.decode("utf-8", errors="replace")
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            result = {
+                "available": False,
+                "checking": False,
+                "current": APP_VERSION,
+                "latest": None,
+                "url": UPDATE_URL,
+                "notes": "",
+                "assets": [],
+                "error": str(exc),
+                "checked_at": checked_at,
+            }
+            self._last_update = result
+            return result
+
+        rel = _release_from_json(text)
+        if rel is None:
+            result = {
+                "available": False,
+                "checking": False,
+                "current": APP_VERSION,
+                "latest": None,
+                "url": UPDATE_URL,
+                "notes": "",
+                "assets": [],
+                "error": None,
+                "checked_at": checked_at,
+            }
+            self._last_update = result
+            return result
+
+        latest = rel.get("version")
+        available = bool(latest) and _compare_versions(APP_VERSION, latest) < 0
+        result = {
+            "available": available,
+            "checking": False,
+            "current": APP_VERSION,
+            "latest": latest,
+            "url": rel.get("url") or UPDATE_URL,
+            "notes": rel.get("notes") or "",
+            "assets": rel.get("assets") or [],
+            "error": None,
+            "checked_at": checked_at,
+        }
+        self._last_update = result
+        return result
+
+    def open_url(self, url: str) -> dict:
+        clean = str(url or "").strip()
+        allowed_prefix = "https://github.com/Imran-Ali-101/Youtube-video-Downloader"
+        if not clean.startswith(allowed_prefix):
+            return {"error": "URL not allowed."}
+        try:
+            webbrowser.open(clean)
+        except Exception as exc:
+            return {"error": str(exc)}
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Install to Windows apps list (Start Menu / Apps & Features)
+    # ------------------------------------------------------------------
+    def install_info(self) -> dict:
+        try:
+            installed = _installed_exe().exists()
+        except Exception:
+            installed = False
+        can_install = False
+        try:
+            src = Path(sys.executable).resolve()
+            dest = _installed_exe().resolve()
+            can_install = bool(
+                sys.platform.startswith("win")
+                and getattr(sys, "frozen", False)
+                and src != dest
+                and not _installed_exe().exists()
+            )
+        except Exception:
+            can_install = False
+        return {
+            "platform": sys.platform,
+            "installed": installed,
+            "can_install": can_install,
+            "location": str(_install_dir()),
+            "running_from": sys.executable,
+        }
+
+    def close_app(self) -> dict:
+        try:
+            if self._window:
+                threading.Timer(0.3, self._window.destroy).start()
+            return {"ok": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def install_to_apps(self) -> dict:
+        try:
+            if not (sys.platform.startswith("win") and getattr(sys, "frozen", False)):
+                return {
+                    "ok": False,
+                    "error": "Installing to the apps list is only available in the Windows build.",
+                }
+            src = Path(sys.executable)
+            dest = _installed_exe()
+            try:
+                if src.resolve() == dest.resolve():
+                    return {"ok": True, "already": True, "installed": True, "location": str(dest.parent)}
+            except Exception:
+                pass
+
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+
+            # Start Menu shortcut
+            lnk = _start_menu_lnk()
+            lnk.parent.mkdir(parents=True, exist_ok=True)
+            ps = (
+                f'$ws = New-Object -ComObject WScript.Shell; '
+                f'$s = $ws.CreateShortcut("{lnk}"); '
+                f'$s.TargetPath = "{dest}"; '
+                f'$s.WorkingDirectory = "{dest.parent}"; '
+                f'$s.IconLocation = "{dest}"; '
+                f'$s.Save()'
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                timeout=60,
+                **subprocess_no_window(),
+            )
+
+            # Registry (Apps & Features / uninstall entry)
+            try:
+                import winreg  # type: ignore
+
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _uninstall_reg_key()) as key:
+                    winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, "StreamGet")
+                    winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, APP_VERSION)
+                    winreg.SetValueEx(key, "Publisher", 0, winreg.REG_SZ, "Md. Imran Ali")
+                    winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(dest.parent))
+                    winreg.SetValueEx(key, "DisplayIcon", 0, winreg.REG_SZ, str(dest))
+                    winreg.SetValueEx(key, "UninstallString", 0, winreg.REG_SZ, f'"{dest}" --uninstall')
+                    winreg.SetValueEx(key, "QuietUninstallString", 0, winreg.REG_SZ, f'"{dest}" --uninstall')
+                    winreg.SetValueEx(key, "NoModify", 0, winreg.REG_DWORD, 1)
+                    winreg.SetValueEx(key, "NoRepair", 0, winreg.REG_DWORD, 1)
+                    try:
+                        size_kb = int(dest.stat().st_size / 1024)
+                    except Exception:
+                        size_kb = 0
+                    winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, size_kb)
+            except Exception:
+                # Registry is best-effort; the copy + shortcut still make it discoverable.
+                pass
+
+            # Launch installed copy then close this instance.
+            popen_kwargs = dict(subprocess_no_window())
+            if sys.platform.startswith("win"):
+                flags = int(popen_kwargs.get("creationflags", 0))
+                flags |= 0x00000008  # DETACHED_PROCESS
+                flags |= 0x00000200  # CREATE_NEW_PROCESS_GROUP
+                popen_kwargs["creationflags"] = flags
+            popen_kwargs["close_fds"] = (os.name != "nt")
+            subprocess.Popen([str(dest)], **popen_kwargs)
+            self.close_app()
+            return {"ok": True, "installed": True, "location": str(dest.parent), "relaunched": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def uninstall_from_apps(self) -> dict:
+        try:
+            if not sys.platform.startswith("win"):
+                return {"ok": False, "error": "Uninstall is only available on Windows."}
+            lnk = _start_menu_lnk()
+            try:
+                if lnk.exists():
+                    lnk.unlink()
+            except Exception:
+                pass
+            try:
+                import winreg  # type: ignore
+
+                try:
+                    winreg.DeleteKey(winreg.HKEY_CURRENT_USER, _uninstall_reg_key())
+                except FileNotFoundError:
+                    pass
+            except Exception:
+                pass
+
+            exe = _installed_exe()
+            inst_dir = _install_dir()
+            # Spawn cleanup to remove the exe after this process exits.
+            cmd = f'ping 127.0.0.1 -n 3 >nul & del /f /q "{exe}" & rmdir "{inst_dir}"'
+            subprocess.Popen(["cmd", "/c", cmd], **subprocess_no_window())
+            return {"ok": True, "removed": True}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

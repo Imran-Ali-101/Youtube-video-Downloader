@@ -366,7 +366,50 @@ def _run_self_test(result_path: Path | None = None) -> int:
     return 0 if not failed else 1
 
 
+def _handle_uninstall() -> int:
+    if not sys.platform.startswith("win"):
+        print("Uninstall is only available on Windows.", file=sys.stderr)
+        return 1
+    try:
+        import ctypes
+
+        MB_YESNO = 0x04
+        MB_ICONQUESTION = 0x20
+        IDYES = 6
+        answer = ctypes.windll.user32.MessageBoxW(
+            None,
+            "Uninstall StreamGet and remove it from the apps list?",
+            "StreamGet",
+            MB_YESNO | MB_ICONQUESTION,
+        )
+        if answer != IDYES:
+            return 0
+        from web_api import Api
+
+        result = Api().uninstall_from_apps()
+        if not result.get("ok"):
+            ctypes.windll.user32.MessageBoxW(
+                None,
+                f"Could not remove StreamGet:\n{result.get('error', 'Unknown error')}",
+                "StreamGet",
+                0x10,  # MB_ICONERROR
+            )
+            return 1
+        ctypes.windll.user32.MessageBoxW(
+            None,
+            "StreamGet has been removed.",
+            "StreamGet",
+            0x40,  # MB_ICONINFORMATION
+        )
+        return 0
+    except Exception as exc:
+        print(f"Uninstall failed: {exc}", file=sys.stderr)
+        return 1
+
+
 def main() -> None:
+    if "--uninstall" in sys.argv:
+        sys.exit(_handle_uninstall())
     if "--self-test" in sys.argv:
         sys.exit(_run_self_test())
     try:

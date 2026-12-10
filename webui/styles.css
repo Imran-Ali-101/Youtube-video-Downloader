@@ -438,6 +438,55 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
 .check-row { display: flex; gap: 22px; flex-wrap: wrap; padding-top: 6px; }
 .logs-row { display: flex; align-items: center; gap: 12px; padding-top: 6px; }
 
+/* ---------- Updates / Install StreamGet ---------- */
+.update-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.update-current { font-weight: 600; font-size: 13px; white-space: nowrap; }
+.update-status {
+  color: var(--dim);
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.update-status.ok { color: var(--success); }
+.update-status.warn { color: var(--warning); }
+.update-status.err { color: var(--danger); }
+.install-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
+.install-app-text { flex: 1 1 300px; min-width: 0; }
+.code-path {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--dim);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  flex: 1 1 260px;
+  min-width: 0;
+  word-break: break-all;
+}
+.install-app-msg { margin: 12px 0 0; }
+.update-modal-body { padding: 14px 16px; }
+.update-modal-line { margin: 0 0 12px; font-weight: 600; }
+#updateNotes {
+  margin: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  color: var(--dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.update-assets { margin: 10px 0 0; }
+.update-modal-foot { gap: 10px; }
+
 /* ---------- Status bar ---------- */
 .statusbar {
   display: flex;
