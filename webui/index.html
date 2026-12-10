@@ -203,6 +203,37 @@
           <pre id="installLog" class="install-log"></pre>
         </div>
 
+        <div class="panel" id="advancedPanel">
+          <h3>Advanced tools</h3>
+
+          <div class="advanced-row">
+            <span class="advanced-label">Repair tools</span>
+            <button id="repairToolsBtn" class="btn btn-ghost" type="button">Repair tools</button>
+            <span class="dim small advanced-hint">Reinstalls yt-dlp or ffmpeg if they are missing or broken.</span>
+          </div>
+
+          <div class="advanced-row">
+            <span class="advanced-label">System Python (optional)</span>
+            <button id="installPythonBtn" class="btn btn-ghost" type="button">Install Python (winget)</button>
+            <span class="dim small advanced-hint">StreamGet on Windows doesn't need system Python (it embeds its own). Use this only for other tools that do.</span>
+          </div>
+
+          <div class="advanced-row" id="powershellRow">
+            <span class="advanced-label">PowerShell</span>
+            <button id="openPowershellBtn" class="btn btn-ghost" type="button">Open PowerShell here</button>
+            <span class="dim small advanced-hint">Opens a terminal in the StreamGet install folder.</span>
+          </div>
+
+          <span id="advancedStatus" class="dim advanced-status" aria-live="polite"></span>
+
+          <div class="console-head">
+            <span class="console-title">Command output</span>
+            <span id="consoleStatePill" class="pill console-pill idle">idle</span>
+            <button id="clearConsoleBtn" class="btn btn-ghost btn-sm" type="button">Clear</button>
+          </div>
+          <pre id="installConsole" class="install-console"></pre>
+        </div>
+
         <div class="panel" id="updatePanel">
           <h3>Updates</h3>
           <div class="update-row">

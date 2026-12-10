@@ -42,6 +42,11 @@ let updateOverride = null;
 let updateOpen = false;
 let uninstallArmed = false;
 let uninstallTimer = null;
+let consoleOffset = 0;
+let consoleBusy = false;
+let consolePollUntil = 0;
+let advancedBusy = false;
+let consoleDemoCleared = false;
 let lastInstallMessage = "";
 const thumbCache = new Map();
 const thumbPending = new Set();
@@ -121,6 +126,12 @@ function demoSnapshot() {
       },
     ],
     install: { running: false, percent: null, message: "", error: null, done: false },
+    install_console: { running: true, command: "winget install --id Python.Python.3.12 ...", done: false, error: null },
+    console_demo_lines: [
+      "$ winget install --id Python.Python.3.12 --exact --silent",
+      "Found Python 3.12 [Python.Python.3.12] Version 3.12.8",
+      "Downloading https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe ...",
+    ],
     update: { available: true, checking: false, current: "2.2.0", latest: "2.3.0", url: "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest", notes: "## StreamGet v2.3.0\n- Added update checker\n- Install to Windows apps list", assets: ["StreamGet.exe", "StreamGet_Linux.deb"], error: null },
     install_info: { platform: "win32", installed: true, can_install: true, location: "C:\\Users\\Demo\\AppData\\Local\\Programs\\StreamGet", running_from: "C:\\Users\\Demo\\Downloads\\StreamGet.exe" },
     webview2: null,
@@ -515,6 +526,52 @@ function renderDeps(snap) {
   }
 }
 
+/* ---------------- Advanced tools / install console ---------------- */
+
+function currentInstallConsole(snap) {
+  const ic = (snap && snap.install_console) || {};
+  return {
+    running: Boolean(ic.running),
+    command: String(ic.command || ""),
+    done: Boolean(ic.done),
+    error: ic.error || null,
+  };
+}
+
+function setAdvancedStatus(text, kind) {
+  const el = $("advancedStatus");
+  el.textContent = text || "";
+  el.className = "dim advanced-status" + (kind ? " " + kind : "");
+  el.title = text || "";
+}
+
+function renderAdvanced(snap) {
+  const ic = currentInstallConsole(snap);
+  const plat = currentInstallInfo(snap).platform;
+  $("powershellRow").classList.toggle("hidden", !plat.startsWith("win"));
+  if (demo && !consoleDemoCleared && snap && Array.isArray(snap.console_demo_lines)) {
+    const el = $("installConsole");
+    const text = snap.console_demo_lines.join("\n");
+    if (el.textContent !== text) el.textContent = text;
+  }
+  if (!sigChanged("advanced", { ic, plat, busy: advancedBusy })) return;
+  const running = ic.running || advancedBusy;
+  $("repairToolsBtn").disabled = running;
+  $("installPythonBtn").disabled = running;
+  let pillState = "idle";
+  if (ic.error) pillState = "error";
+  else if (ic.running) pillState = "running";
+  else if (ic.done) pillState = "done";
+  const pill = $("consoleStatePill");
+  pill.className = "pill console-pill " + pillState;
+  pill.textContent = pillState;
+  if (ic.error) setAdvancedStatus(String(ic.error), "err");
+  else if (ic.done) setAdvancedStatus("Finished.", "ok");
+  else if (ic.running) setAdvancedStatus("Running… (output below)", "warn");
+  /* Idle with no snapshot signal: keep the last local status (e.g. an
+     action error reported while the backend is idle). */
+}
+
 /* ---------------- Updates / Install StreamGet ---------------- */
 
 const DEFAULT_UPDATE_URL = "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest";
@@ -678,6 +735,7 @@ function renderDynamic(snap, force) {
   renderPlaylists(snap);
   renderHistory(snap);
   renderDeps(snap);
+  renderAdvanced(snap);
   renderUpdates(snap);
   renderInstallApp(snap);
   if (currentPage === "settings") syncSettingsInputs(snap);
@@ -1085,6 +1143,84 @@ async function doUninstallApp() {
   refreshNow();
 }
 
+/* ---------------- Advanced tools actions / console polling ---------------- */
+
+async function pollConsoleOnce() {
+  if (consoleBusy || demo) return;
+  const a = api();
+  if (!a || typeof a.get_install_console !== "function") return;
+  consoleBusy = true;
+  try {
+    const res = await a.get_install_console(consoleOffset);
+    if (!res) return;
+    const appendLines = (lines, total) => {
+      if (lines.length) {
+        const el = $("installConsole");
+        el.textContent += (el.textContent ? "\n" : "") + lines.join("\n");
+        el.scrollTop = el.scrollHeight;
+      }
+      if (typeof total === "number") consoleOffset = total;
+    };
+    if (typeof res.total === "number" && res.total < consoleOffset) {
+      /* Console buffer was cleared/reset elsewhere: start over. */
+      $("installConsole").textContent = "";
+      consoleOffset = 0;
+      const retry = await a.get_install_console(0);
+      if (retry) appendLines(Array.isArray(retry.lines) ? retry.lines : [], retry.total);
+      return;
+    }
+    appendLines(Array.isArray(res.lines) ? res.lines : [], res.total);
+  } catch (e) { /* next tick retries */ } finally {
+    consoleBusy = false;
+  }
+}
+
+async function startAdvancedAction(fnName) {
+  if (advancedBusy) return;
+  const a = api();
+  if (!a || demo || typeof a[fnName] !== "function") {
+    showToast("Demo mode — this action is unavailable here.");
+    return;
+  }
+  advancedBusy = true;
+  if (snapshot) renderAdvanced(snapshot);
+  try {
+    const res = await a[fnName]();
+    if (res && res.error) {
+      setAdvancedStatus(String(res.error), "err");
+    } else if (res && res.started) {
+      setAdvancedStatus("Running… (output below)", "warn");
+      consolePollUntil = Date.now() + 5000;
+      pollConsoleOnce();
+    } else if (res && res.ok && fnName === "open_powershell") {
+      showToast("PowerShell opened.");
+    }
+  } catch (e) {
+    setAdvancedStatus(String(e && e.message ? e.message : e), "err");
+  } finally {
+    advancedBusy = false;
+    if (snapshot) renderAdvanced(snapshot);
+  }
+}
+
+async function clearInstallConsole() {
+  const el = $("installConsole");
+  if (demo) {
+    consoleDemoCleared = true;
+    consoleOffset = 0;
+    el.textContent = "";
+    return;
+  }
+  const a = api();
+  if (a && typeof a.clear_install_console === "function") {
+    try {
+      await a.clear_install_console();
+    } catch (e) { /* local view still resets below */ }
+  }
+  consoleOffset = 0;
+  el.textContent = "";
+}
+
 /* ---------------- Static control bindings ---------------- */
 
 function bindControls() {
@@ -1264,6 +1400,10 @@ function bindControls() {
     if (e.target === $("updateModal")) closeUpdateModal();
   });
   $("uninstallAppBtn").addEventListener("click", doUninstallApp);
+  $("repairToolsBtn").addEventListener("click", () => startAdvancedAction("repair_tools"));
+  $("installPythonBtn").addEventListener("click", () => startAdvancedAction("install_python"));
+  $("openPowershellBtn").addEventListener("click", () => startAdvancedAction("open_powershell"));
+  $("clearConsoleBtn").addEventListener("click", clearInstallConsole);
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && logsOpen) closeLogs();
     if (e.key === "Escape" && updateOpen) closeUpdateModal();
@@ -1397,6 +1537,8 @@ async function startReal() {
       if (snap) {
         snapshot = snap;
         renderDynamic(snap);
+        const ic = snap.install_console || {};
+        if (ic.running || Date.now() < consolePollUntil) pollConsoleOnce();
       }
     } catch (e) { /* next tick retries */ }
     pollBusy = false;

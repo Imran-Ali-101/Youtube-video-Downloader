@@ -1,6 +1,7 @@
 """Offline tests for web_api pure helpers and Api validation/snapshot."""
 
 import os
+import time
 import sys
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from web_api import (
     _parse_version_text,
     _release_from_json,
     _shortcut_ps,
+    _winget_python_ps,
 )
 
 
@@ -485,3 +487,159 @@ def test_uninstall_cleanup_argv(monkeypatch, tmp_path):
     assert "for /l" in cleanup
     assert str(exe) in cleanup
     assert str(exe.parent) in cleanup
+
+
+# ---------------------------------------------------------------------------
+# PowerShell / install console (v2.7)
+# ---------------------------------------------------------------------------
+
+def test_winget_python_ps():
+    cmd = _winget_python_ps()
+    assert "winget install --id Python.Python.3.12" in cmd
+    assert "--accept-source-agreements" in cmd
+    assert "--accept-package-agreements" in cmd
+
+
+def test_install_python_linux_error(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    result = api.install_python()
+    assert "error" in result
+    assert "apt install python3" in result["error"]
+
+
+def test_open_powershell_linux_error(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    result = api.open_powershell()
+    assert "error" in result
+
+
+def test_install_console_basic(api):
+    assert api.get_install_console(0) == {"lines": [], "total": 0}
+    api._console_append("one")
+    api._console_append("two")
+    api._console_append("three")
+    got = api.get_install_console(2)
+    assert got["lines"] == ["three"]
+    assert got["total"] == 3
+    cleared = api.clear_install_console()
+    assert cleared == {"ok": True}
+    assert api.get_install_console(0) == {"lines": [], "total": 0}
+
+
+def test_install_console_cap(api):
+    for i in range(810):
+        api._console_append(f"line {i}")
+    got = api.get_install_console(0)
+    assert got["total"] == 800
+    assert got["lines"][0] == "line 10"
+    assert got["lines"][-1] == "line 809"
+
+
+def test_repair_tools_runs_missing_and_unverified(api, monkeypatch):
+    from deps import DependencyReport, DepStatus
+
+    report = DependencyReport(
+        python=DepStatus("python", True, "ok"),
+        tkinter=DepStatus("tkinter", True, "ok"),
+        ffmpeg=DepStatus("ffmpeg", True, "C:/ffmpeg.exe", version=""),
+        ytdlp=DepStatus("yt-dlp", False, "Not found"),
+        webview=DepStatus("webview", True, "ok"),
+    )
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: report)
+
+    calls = []
+
+    def fake_install_ytdlp(cb, cancel):
+        calls.append("ytdlp")
+        cb(10, "downloading yt-dlp")
+
+    def fake_install_ffmpeg(cb, cancel):
+        calls.append("ffmpeg")
+        cb(20, "downloading ffmpeg")
+
+    monkeypatch.setattr(web_api.deps, "install_ytdlp", fake_install_ytdlp)
+    monkeypatch.setattr(web_api.deps, "install_ffmpeg", fake_install_ffmpeg)
+
+    res = api.repair_tools()
+    assert res == {"started": True}
+
+    # join/poll for completion
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with api._console_lock:
+            done = api._console_state.get("done")
+        if done:
+            break
+        time.sleep(0.05)
+
+    with api._console_lock:
+        state = dict(api._console_state)
+    assert state["done"] is True
+    assert state["running"] is False
+    assert calls == ["ytdlp", "ffmpeg"]  # ytdlp first, then ffmpeg
+    console = api.get_install_console(0)["lines"]
+    assert "Repair finished." in console
+
+
+def test_install_python_fake_popen_success(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = ["hello\n", "world\n"]
+            self.returncode = 0
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: FakeProc())
+
+    res = api.install_python()
+    assert res == {"started": True}
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with api._console_lock:
+            if api._console_state.get("done"):
+                break
+        time.sleep(0.05)
+
+    console = api.get_install_console(0)["lines"]
+    assert "hello" in console
+    assert "world" in console
+    with api._console_lock:
+        state = dict(api._console_state)
+    assert state["done"] is True
+    assert state["error"] is None
+
+
+def test_install_python_fake_popen_failure(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = ["oops\n"]
+            self.returncode = 1
+
+        def wait(self):
+            return 1
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: FakeProc())
+
+    res = api.install_python()
+    assert res == {"started": True}
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        with api._console_lock:
+            if api._console_state.get("done"):
+                break
+        time.sleep(0.05)
+
+    with api._console_lock:
+        state = dict(api._console_state)
+    assert state["done"] is True
+    assert state["error"] is not None
+    assert "code 1" in state["error"]
+    console = api.get_install_console(0)["lines"]
+    assert any("code 1" in line for line in console)

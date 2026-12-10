@@ -410,6 +410,11 @@ def _install_copy_and_shortcut(src: Path, dest: Path) -> dict:
     return {"ok": True, "installed": True, "location": str(dest.parent)}
 
 
+def _winget_python_ps() -> str:
+    """Return the PowerShell command used to install Python via winget."""
+    return "winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements"
+
+
 @dataclass
 class _Item:
     item_id: int
@@ -467,6 +472,9 @@ class Api:
         }
         self._install_cancel = threading.Event()
         self._log_lines: list[str] = []
+        self._console_lines: list[str] = []
+        self._console_lock = threading.Lock()
+        self._console_state: dict[str, Any] = {"running": False, "command": "", "done": False, "error": None}
         self._active_id: int | None = None
         self._active_engine = None
         self._paused = False
@@ -614,6 +622,8 @@ class Api:
             snapshot["install_info"] = self.install_info()
         except Exception:
             snapshot["install_info"] = {}
+        with self._console_lock:
+            snapshot["install_console"] = dict(self._console_state)
         return snapshot
 
     # ------------------------------------------------------------------
@@ -1486,6 +1496,157 @@ class Api:
     def cancel_install(self) -> None:
         self._install_cancel.set()
         self._log("Cancelling install…")
+
+    # ------------------------------------------------------------------
+    # Install console (PowerShell / winget / repair tools)
+    # ------------------------------------------------------------------
+    def _console_append(self, line: str) -> None:
+        text = str(line).rstrip("\n").rstrip("\r")
+        with self._console_lock:
+            self._console_lines.append(text)
+            excess = len(self._console_lines) - 800
+            if excess > 0:
+                del self._console_lines[:excess]
+        self._log(text)
+
+    def get_install_console(self, offset: int = 0) -> dict:
+        try:
+            start = int(offset)
+        except Exception:
+            start = 0
+        if start < 0:
+            start = 0
+        with self._console_lock:
+            lines = list(self._console_lines)
+            total = len(lines)
+        if start > total:
+            start = 0
+        return {"lines": lines[start:], "total": total}
+
+    def clear_install_console(self) -> dict:
+        with self._console_lock:
+            self._console_lines = []
+        return {"ok": True}
+
+    def install_python(self) -> dict:
+        try:
+            if not sys.platform.startswith("win"):
+                return {"error": "On Linux, install Python with your package manager: sudo apt install python3"}
+            with self._console_lock:
+                if self._console_state.get("running"):
+                    return {"error": "Another install is already running."}
+                cmd = _winget_python_ps()
+                self._console_state = {"running": True, "command": cmd, "done": False, "error": None}
+            self._console_append("$ " + cmd)
+
+            def worker() -> None:
+                rc = None
+                try:
+                    proc = subprocess.Popen(
+                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        **subprocess_no_window(),
+                    )
+                    try:
+                        if proc.stdout is not None:
+                            for line in proc.stdout:
+                                self._console_append(line)
+                    finally:
+                        rc = proc.wait()
+                    if rc != 0:
+                        err = f"winget exited with code {rc}"
+                        self._console_append(err)
+                        with self._console_lock:
+                            self._console_state["error"] = err
+                except Exception as exc:
+                    err = str(exc) or "Install failed."
+                    self._console_append(err)
+                    with self._console_lock:
+                        self._console_state["error"] = err
+                finally:
+                    with self._console_lock:
+                        self._console_state["running"] = False
+                        self._console_state["done"] = True
+
+            threading.Thread(target=worker, daemon=True).start()
+            return {"started": True}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def open_powershell(self) -> dict:
+        try:
+            if not sys.platform.startswith("win"):
+                return {"error": "PowerShell is only available on Windows."}
+            install_dir = _install_dir()
+            try:
+                install_dir.mkdir(parents=True, exist_ok=True)
+            except Exception:
+                pass
+            creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+            subprocess.Popen(
+                ["powershell", "-NoExit", "-Command", f'Set-Location -LiteralPath "{install_dir}"'],
+                creationflags=creationflags,
+            )
+            return {"ok": True}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def repair_tools(self) -> dict:
+        try:
+            with self._console_lock:
+                if self._console_state.get("running"):
+                    return {"error": "Another install is already running."}
+                self._console_state = {"running": True, "command": "Repairing tools...", "done": False, "error": None}
+            cancel_event = threading.Event()
+
+            def worker() -> None:
+                try:
+                    report = deps.check_dependencies()
+                    targets: list[tuple[str, str]] = []
+                    for field_name, fn_name in (("ytdlp", "install_ytdlp"), ("ffmpeg", "install_ffmpeg")):
+                        status = getattr(report, field_name, None)
+                        if status is None:
+                            targets.append((field_name, fn_name))
+                            continue
+                        version = getattr(status, "version", None)
+                        if (not getattr(status, "found", False)) or (version is None or str(version).strip() == ""):
+                            targets.append((field_name, fn_name))
+
+                    if not targets:
+                        self._console_append("No tool repair needed.")
+
+                    for field_name, fn_name in targets:
+                        with self._console_lock:
+                            self._console_state["command"] = f"Repairing {field_name}..."
+                        self._console_append(f"Repairing {field_name}...")
+
+                        def cb(percent, msg, _name=field_name):
+                            prefix = "" if percent is None else str(percent)
+                            line = f"{prefix} {msg}".strip()
+                            if line:
+                                self._console_append(line)
+
+                        getattr(deps, fn_name)(cb, cancel_event.is_set)
+
+                    self._console_append("Repair finished.")
+                except Exception as exc:
+                    err = str(exc) or "Repair failed."
+                    self._console_append(err)
+                    with self._console_lock:
+                        self._console_state["error"] = err
+                finally:
+                    with self._console_lock:
+                        self._console_state["running"] = False
+                        self._console_state["done"] = True
+
+            threading.Thread(target=worker, daemon=True).start()
+            return {"started": True}
+        except Exception as exc:
+            return {"error": str(exc)}
 
     # ------------------------------------------------------------------
     # Update check (GitHub Releases)

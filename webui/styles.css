@@ -439,6 +439,46 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
 .check-row { display: flex; gap: 22px; flex-wrap: wrap; padding-top: 6px; }
 .logs-row { display: flex; align-items: center; gap: 12px; padding-top: 6px; }
 
+/* ---------- Advanced tools / install console ---------- */
+.advanced-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 6px; }
+.advanced-row + .advanced-row { border-top: 1px solid var(--border); padding-top: 6px; }
+.advanced-label { font-weight: 600; font-size: 13px; min-width: 176px; }
+.advanced-hint { flex: 1 1 280px; min-width: 0; }
+.advanced-status {
+  display: block;
+  margin-top: 4px;
+  min-height: 18px;
+  color: var(--dim);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.advanced-status.ok { color: var(--success); }
+.advanced-status.warn { color: var(--warning); }
+.advanced-status.err { color: var(--danger); }
+.console-head { display: flex; align-items: center; gap: 10px; margin: 6px 0 6px; }
+.console-title { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; }
+.console-pill.idle { color: var(--dim); }
+.console-pill.running { color: var(--accent1); border-color: var(--accent1); }
+.console-pill.done { color: var(--success); border-color: var(--success); }
+.console-pill.error { color: var(--danger); border-color: var(--danger); }
+.install-console {
+  margin: 0;
+  min-height: 56px;
+  max-height: 200px;
+  overflow-y: auto;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 12px;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 /* ---------- Updates / Install StreamGet ---------- */
 .update-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; }
 .update-current { font-weight: 600; font-size: 13px; white-space: nowrap; }
