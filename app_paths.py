@@ -8,7 +8,10 @@ import sys
 from pathlib import Path
 
 APP_NAME = "StreamGet"
-APP_VERSION = "2.2.0"
+# IMPORTANT: bump APP_VERSION on every release. Update checks compare this value
+# against the latest GitHub release version (release body/name/tag), so leaving it
+# stale makes the app report "up to date" even when a newer build exists.
+APP_VERSION = "2.5.0"
 HISTORY_LIMIT = 200
 
 DEFAULT_CONFIG = {

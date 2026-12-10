@@ -161,16 +161,30 @@ class _FakeResp:
 
 def test_check_updates_offline(api, monkeypatch):
     def boom(*args, **kwargs):
-        raise web_api.urllib.error.URLError("offline")
+        raise web_api.urllib.error.URLError(OSError("boom"))
 
     monkeypatch.setattr(web_api.urllib.request, "urlopen", boom)
     result = api.check_updates()
     assert result["available"] is False
     assert result["checking"] is False
     assert result["current"] == app_paths.APP_VERSION
-    assert "offline" in (result.get("error") or "")
+    assert result["error"] == "No internet connection."
     # stored on instance
     assert api._last_update["available"] is False
+
+
+def test_check_updates_http_error_keeps_str(api, monkeypatch):
+    def boom(*args, **kwargs):
+        raise web_api.urllib.error.HTTPError(
+            "https://api.github.com/", 403, "rate limit", hdrs=None, fp=None
+        )
+
+    monkeypatch.setattr(web_api.urllib.request, "urlopen", boom)
+    result = api.check_updates()
+    assert result["available"] is False
+    assert result["error"] is not None
+    assert "403" in result["error"]
+    assert result["error"] != "No internet connection."
 
 
 def _release_json_for(version: str) -> bytes:
@@ -434,3 +448,40 @@ def test_auto_install_flow_windows_fake(api, monkeypatch, tmp_path):
     # No new copy happened (dest unchanged); shortcut may be refreshed only on heal,
     # but the key assertion is the dest was not recopied.
     assert dest.read_bytes() == b"fake-exe-binary"
+
+
+def test_uninstall_cleanup_argv(monkeypatch, tmp_path):
+    # Simulate Windows uninstall cleanup scheduling.
+    exe = tmp_path / "Programs" / "StreamGet" / "StreamGet.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"fake")
+    lnk = tmp_path / "Menu" / "StreamGet.lnk"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(web_api, "_installed_exe", lambda: exe)
+    monkeypatch.setattr(web_api, "_start_menu_lnk", lambda: lnk)
+
+    recorded = {}
+
+    def fake_popen(cmd, *args, **kwargs):
+        recorded["cmd"] = cmd
+        recorded["kwargs"] = kwargs
+        class P:
+            pass
+        return P()
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
+
+    api = web_api.Api()
+    result = api.uninstall_from_apps()
+
+    assert result["ok"] is True
+    assert result["removed"] is True
+    assert result["cleanup"] == "scheduled"
+    cmd = recorded["cmd"]
+    assert cmd[0] == "cmd"
+    assert cmd[1] == "/c"
+    cleanup = cmd[2]
+    assert "for /l" in cleanup
+    assert str(exe) in cleanup
+    assert str(exe.parent) in cleanup

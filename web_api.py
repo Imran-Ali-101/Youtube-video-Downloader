@@ -1499,6 +1499,15 @@ class Api:
                 raw = resp.read()
             text = raw.decode("utf-8", errors="replace")
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            err = str(exc)
+            if isinstance(exc, urllib.error.HTTPError):
+                err = str(exc)
+            elif isinstance(exc, urllib.error.URLError):
+                reason = getattr(exc, "reason", None)
+                if isinstance(reason, (OSError, TimeoutError)):
+                    err = "No internet connection."
+            elif isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+                err = "No internet connection."
             result = {
                 "available": False,
                 "checking": False,
@@ -1507,7 +1516,7 @@ class Api:
                 "url": UPDATE_URL,
                 "notes": "",
                 "assets": [],
-                "error": str(exc),
+                "error": err,
                 "checked_at": checked_at,
             }
             self._last_update = result
@@ -1685,10 +1694,14 @@ class Api:
                 pass
 
             exe = _installed_exe()
-            inst_dir = _install_dir()
-            # Spawn cleanup to remove the exe after this process exits.
-            cmd = f'ping 127.0.0.1 -n 3 >nul & del /f /q "{exe}" & rmdir "{inst_dir}"'
-            subprocess.Popen(["cmd", "/c", cmd], **subprocess_no_window())
-            return {"ok": True, "removed": True}
+            # Spawn a retrying detached cleanup so the locked running exe can be
+            # deleted after this process exits.
+            cleanup = (
+                'for /l %i in (1,1,30) do ('
+                f'del /f /q "{exe}" >nul 2>&1 && rmdir "{exe.parent}" >nul 2>&1 && exit /b '
+                '|| ping -n 2 127.0.0.1 >nul)'
+            )
+            subprocess.Popen(["cmd", "/c", cleanup], **subprocess_no_window())
+            return {"ok": True, "removed": True, "cleanup": "scheduled"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}

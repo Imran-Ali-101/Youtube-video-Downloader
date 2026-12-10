@@ -686,3 +686,62 @@ def test_install_webview_stack_package_sets_linux_and_windows(tmp_path: Path) ->
         "pycparser",
     ]
 
+
+
+def test_check_dependencies_requires_successful_version_probe(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    fake_ffmpeg = tmp_path / "bin" / "ffmpeg"
+    fake_ffmpeg.parent.mkdir(parents=True, exist_ok=True)
+    fake_ffmpeg.write_text("fake", encoding="utf-8")
+    fake_ytdlp = tmp_path / "bin" / "yt-dlp"
+    fake_ytdlp.write_text("fake", encoding="utf-8")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        # Both binaries exist but version probe fails (e.g. dead shebang / missing interpreter).
+        with patch("deps.find_ffmpeg", return_value=fake_ffmpeg):
+            with patch("deps.ytdlp_command", return_value=[str(fake_ytdlp)]):
+                with patch("deps._run_version", return_value=None):
+                    report = check_dependencies()
+
+    assert report.ffmpeg.found is False
+    assert report.ffmpeg.path == str(fake_ffmpeg)
+    assert report.ffmpeg.version is None
+    assert "could not be run" in report.ffmpeg.detail
+    assert str(fake_ffmpeg) in report.ffmpeg.detail
+
+    assert report.ytdlp.found is False
+    assert report.ytdlp.path == str(fake_ytdlp)
+    assert report.ytdlp.version is None
+    assert "could not be run" in report.ytdlp.detail
+    assert str(fake_ytdlp) in report.ytdlp.detail
+
+    # ready must not be true when probes fail
+    assert report.ready is False
+
+
+def test_check_dependencies_found_when_version_probe_succeeds(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    fake_ffmpeg = tmp_path / "bin" / "ffmpeg"
+    fake_ffmpeg.parent.mkdir(parents=True, exist_ok=True)
+    fake_ffmpeg.write_text("fake", encoding="utf-8")
+    fake_ytdlp = tmp_path / "bin" / "yt-dlp"
+    fake_ytdlp.write_text("fake", encoding="utf-8")
+
+    def fake_version(cmd, timeout=5.0):
+        if "ffmpeg" in str(cmd[0]).lower():
+            return "ffmpeg version 6.0"
+        return "2026.01.01"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.find_ffmpeg", return_value=fake_ffmpeg):
+            with patch("deps.ytdlp_command", return_value=[str(fake_ytdlp)]):
+                with patch("deps._run_version", side_effect=fake_version):
+                    with patch("deps.webview_available", return_value=True):
+                        report = check_dependencies()
+
+    assert report.ffmpeg.found is True
+    assert report.ffmpeg.version == "ffmpeg version 6.0"
+    assert report.ytdlp.found is True
+    assert report.ytdlp.version == "2026.01.01"

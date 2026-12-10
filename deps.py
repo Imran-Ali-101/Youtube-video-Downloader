@@ -721,10 +721,17 @@ def check_dependencies() -> DependencyReport:
         ffmpeg_version: str | None = None
         if ffmpeg_path:
             ffmpeg_version = _run_version([str(ffmpeg_path), "-version"], timeout=5)
+        ffmpeg_found = ffmpeg_path is not None and ffmpeg_version is not None
+        if ffmpeg_path and ffmpeg_version is None:
+            ffmpeg_detail = f"{ffmpeg_path} exists but could not be run"
+        elif ffmpeg_path:
+            ffmpeg_detail = str(ffmpeg_path)
+        else:
+            ffmpeg_detail = "Not found"
         ffmpeg_status = DepStatus(
             name="ffmpeg",
-            found=ffmpeg_path is not None,
-            detail=str(ffmpeg_path) if ffmpeg_path else "Not found",
+            found=ffmpeg_found,
+            detail=ffmpeg_detail,
             path=str(ffmpeg_path) if ffmpeg_path else None,
             version=ffmpeg_version,
         )
@@ -737,11 +744,19 @@ def check_dependencies() -> DependencyReport:
         ytdlp_version: str | None = None
         if ytdlp_cmd:
             ytdlp_version = _run_version(ytdlp_cmd + ["--version"], timeout=5)
+        ytdlp_found = ytdlp_cmd is not None and ytdlp_version is not None
+        ytdlp_path = str(ytdlp_cmd[0]) if ytdlp_cmd else None
+        if ytdlp_cmd and ytdlp_version is None:
+            ytdlp_detail = f"{ytdlp_path} exists but could not be run"
+        elif ytdlp_cmd:
+            ytdlp_detail = ytdlp_path or "Found"
+        else:
+            ytdlp_detail = "Not found"
         ytdlp_status = DepStatus(
             name="yt-dlp",
-            found=ytdlp_cmd is not None,
-            detail=str(ytdlp_cmd[0]) if ytdlp_cmd else "Not found",
-            path=str(ytdlp_cmd[0]) if ytdlp_cmd else None,
+            found=ytdlp_found,
+            detail=ytdlp_detail,
+            path=ytdlp_path,
             version=ytdlp_version,
         )
     except Exception as exc:

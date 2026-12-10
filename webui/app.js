@@ -449,9 +449,9 @@ function renderHistory(snap) {
 
 function depPill(dep) {
   if (!dep) return '<span class="pill dep-pill checking">Checking</span>';
-  if (!dep.found) return '<span class="pill dep-pill missing">Missing</span>';
+  if (dep.found === false) return '<span class="pill dep-pill missing">Missing</span>';
   const version = String(dep.version || "").trim();
-  if (!version) return '<span class="pill dep-pill unverified">Unverified</span>';
+  if (!dep.found || !version) return '<span class="pill dep-pill unverified">Unverified</span>';
   return '<span class="pill dep-pill ready">Ready</span>';
 }
 
@@ -518,6 +518,21 @@ function renderDeps(snap) {
 /* ---------------- Updates / Install StreamGet ---------------- */
 
 const DEFAULT_UPDATE_URL = "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest";
+const OFFLINE_UPDATE_ERROR = "No internet connection.";
+
+/* The backend reports a failed offline check with this exact error text;
+   show it plainly (neutral toast / warning status) instead of failure styling. */
+function isOfflineUpdateError(error) {
+  return String(error || "").trim() === OFFLINE_UPDATE_ERROR;
+}
+
+function toastUpdateError(error) {
+  if (isOfflineUpdateError(error)) {
+    showToast(OFFLINE_UPDATE_ERROR);
+  } else {
+    showToast(shorten(`Update check failed: ${error}`, 90), true);
+  }
+}
 
 function normalizeUpdate(u, snap) {
   u = u || {};
@@ -554,12 +569,12 @@ function renderUpdates(snap) {
   let statusClass = "dim update-status";
   if (u.error) {
     statusText = String(u.error);
-    statusClass += " err";
+    statusClass += isOfflineUpdateError(u.error) ? " warn" : " err";
   } else if (u.available && u.latest) {
-    statusText = `Update available: v${u.latest}`;
+    statusText = `Update available: v${u.latest} (you have v${u.current})`;
     statusClass += " warn";
   } else if (updateCheckDone && !u.checking) {
-    statusText = "You are up to date.";
+    statusText = `You are up to date (v${u.current}).`;
     statusClass += " ok";
   }
   status.textContent = statusText;
@@ -975,9 +990,9 @@ async function doCheckUpdates() {
     if (result && result.available) {
       openUpdateModal(updateOverride || result);
     } else if (result && result.error) {
-      showToast(shorten(`Update check failed: ${result.error}`, 90), true);
+      toastUpdateError(result.error);
     } else if (result) {
-      showToast("You are up to date.");
+      showToast(`You are up to date (v${currentUpdate(snapshot).current}).`);
     } else {
       showToast("Update check failed: no response.", true);
     }
@@ -985,7 +1000,7 @@ async function doCheckUpdates() {
     const msg = String(e && e.message ? e.message : e) || "Could not check for updates.";
     updateOverride = normalizeUpdate({ available: false, error: msg }, snapshot);
     updateCheckDone = true;
-    showToast(shorten(`Update check failed: ${msg}`, 90), true);
+    toastUpdateError(msg);
   } finally {
     updateChecking = false;
     if (snapshot) renderUpdates(snapshot);
@@ -1052,7 +1067,13 @@ async function doUninstallApp() {
   try {
     const res = await a.uninstall_from_apps();
     if (res && res.ok) {
-      showToast("StreamGet removed from the apps list.");
+      showToast("StreamGet removed. Closing…");
+      if (typeof a.close_app === "function") {
+        try {
+          await a.close_app();
+        } catch (e) { /* closing is best-effort; the cleanup retries on exit */ }
+        return;
+      }
       showInstallAppMsg("You can close this window.");
     } else {
       showToast((res && res.error) || "Uninstall failed.", true);
