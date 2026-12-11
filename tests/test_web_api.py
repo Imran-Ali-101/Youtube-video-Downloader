@@ -78,6 +78,8 @@ def test_is_playlist_url():
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     return Api()
 
 
@@ -1179,6 +1181,9 @@ def test_fetch_info_playlist_adds_flat_playlist(api, monkeypatch):
     assert result["error"] is None
     assert captured
     assert "--flat-playlist" in captured[0]
+    assert any("%(playlist_title)s" in a for a in captured[0])
+    assert web_api._PLAYLIST_INFO_TEMPLATE in captured[0]
+    assert web_api._INFO_TEMPLATE not in captured[0]
 
 
 def test_fetch_info_normal_video_no_flat_playlist(api, monkeypatch):
@@ -1194,6 +1199,71 @@ def test_fetch_info_normal_video_no_flat_playlist(api, monkeypatch):
     assert result["error"] is None
     assert captured
     assert "--flat-playlist" not in captured[0]
+    assert not any("%(playlist_title)s" in a for a in captured[0])
+    assert web_api._PLAYLIST_INFO_TEMPLATE not in captured[0]
+    assert web_api._INFO_TEMPLATE in captured[0]
+
+
+def test_fetch_info_na_line_sanitizes_to_none(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+
+    def fake_run(args, **kwargs):
+        return _FakeRunResult(stdout="NA\x1fNA\x1fNA\x1fNA\x1f823\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/playlist?list=PLabc123")
+    assert result["error"] is None
+    assert result["title"] is None
+    assert result["uploader"] is None
+    assert result["thumbnail"] is None
+    assert result["count"] == 823
+    assert result["is_playlist"] is True
+
+
+def test_fetch_info_playlist_header_real_title(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+
+    def fake_run(args, **kwargs):
+        assert any("%(playlist_title)s" in a for a in args)
+        assert "--flat-playlist" in args
+        return _FakeRunResult(
+            stdout="Motu Patlu Episodes\x1fNA\x1fNA\x1fNA\x1f823\n", stderr="", returncode=0
+        )
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/playlist?list=PLabc123")
+    assert result["error"] is None
+    assert result["title"] == "Motu Patlu Episodes"
+    assert result["count"] == 823
+    assert result["uploader"] is None
+    assert result["thumbnail"] is None
+    assert result["duration_label"] == ""
+
+
+def test_parse_info_output_sanitizes_missing_markers():
+    parsed = _parse_info_output("Motu Patlu Episodes\x1fNA\x1fNA\x1fNA\x1f823")
+    assert parsed is not None
+    assert parsed["title"] == "Motu Patlu Episodes"
+    assert parsed["uploader"] is None
+    assert parsed["thumbnail"] is None
+    assert parsed["duration"] is None
+    assert parsed["count"] == 823
+
+    parsed_na = _parse_info_output("NA\x1fNA\x1fNA\x1fNA\x1f823")
+    assert parsed_na is not None
+    assert parsed_na["title"] is None
+    assert parsed_na["uploader"] is None
+    assert parsed_na["thumbnail"] is None
+    assert parsed_na["count"] == 823
+
+    # Case-insensitive missing markers, stripped.
+    assert web_api._str_or_none(" na ") is None
+    assert web_api._str_or_none("None") is None
+    assert web_api._str_or_none("NULL") is None
+    assert web_api._str_or_none("n/a") is None
+    assert web_api._str_or_none("") is None
+    assert web_api._str_or_none(None) is None
+    assert web_api._str_or_none(" Real Title ") == "Real Title"
 
 
 def test_fetch_info_nonzero_logs_tail(api, monkeypatch):
@@ -1210,3 +1280,504 @@ def test_fetch_info_nonzero_logs_tail(api, monkeypatch):
     log_lines = api.get_logs(0)["lines"]
     assert any("ERROR: HTTP Error 403" in line for line in log_lines)
     assert any("line 14" in line for line in log_lines)
+
+
+# ---------------------------------------------------------------------------
+# Deep-audit fixes (lock scope, save dir, linux installer, pause race, ...)
+# ---------------------------------------------------------------------------
+
+def _audit_item(api, tmp_path, item_id=1, **overrides):
+    kwargs = dict(
+        item_id=item_id,
+        url="https://www.youtube.com/watch?v=abc123",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+    )
+    kwargs.update(overrides)
+    item = web_api._Item(**kwargs)
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item_id] = item
+        api._next_id = max(api._next_id, item_id + 1)
+    return item
+
+
+def test_finish_item_history_and_open_outside_lock(api, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    downloaded = tmp_path / "video.mp4"
+    downloaded.write_bytes(b"data")
+    item = _audit_item(api, tmp_path, 1, open_after=True, title="My Video")
+    item.status = "downloading"
+    api._active_id = 1
+    api._active_engine = object()
+
+    events = []
+
+    def fake_add_history(entry):
+        events.append(("history", entry["filepath"], api.lock._is_owned()))
+
+    def fake_open_path(path):
+        events.append(("open", str(path), api.lock._is_owned()))
+
+    advance_calls = []
+
+    def fake_start_next():
+        advance_calls.append((api._active_id, api.lock._is_owned()))
+
+    monkeypatch.setattr(web_api, "add_history", fake_add_history)
+    monkeypatch.setattr(web_api, "open_path", fake_open_path)
+    monkeypatch.setattr(api, "_start_next_locked", fake_start_next)
+
+    result = SimpleNamespace(
+        ok=True, succeeded=1, files=[str(downloaded)], errors=[], returncode=0
+    )
+    api._finish_item(1, result)
+
+    assert item.status == "done"
+    # Queue advance still happens under the lock, with active cleared first.
+    assert advance_calls == [(None, True)]
+    # History + open happen after the lock is released, history first.
+    assert ("history", str(downloaded), False) in events
+    assert ("open", str(downloaded), False) in events
+    kinds = [e[0] for e in events]
+    assert kinds.index("history") < kinds.index("open")
+
+
+def test_add_download_unusable_save_dir_returns_error(api, tmp_path):
+    blocker = tmp_path / "blocker"
+    blocker.write_bytes(b"x")
+    result = api.add_download(
+        {
+            "url": "https://www.youtube.com/watch?v=abc123",
+            "save_dir": str(blocker / "sub"),
+        }
+    )
+    assert "error" in result
+    assert "not usable" in result["error"]
+    assert api.items == []
+
+
+def test_add_download_expanduser_save_dir(api, tmp_path):
+    result = api.add_download(
+        {
+            "url": "https://www.youtube.com/watch?v=abc123",
+            "save_dir": "~/expanded_audit_dir",
+        }
+    )
+    assert result.get("ok") is True
+    item = api._item_by_id[result["id"]]
+    assert item.save_dir == tmp_path / "expanded_audit_dir"
+    assert item.save_dir.is_dir()
+
+
+def _setup_linux_update(api, monkeypatch, proc):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: "/usr/bin/" + name)
+    popen_calls = []
+
+    def fake_popen(cmd, *args, **kwargs):
+        popen_calls.append((list(cmd), kwargs))
+        return proc
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
+    payload = b"!<arch>\n" + b"fake deb content " * 5
+    monkeypatch.setattr(
+        web_api.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeDownloadResp(payload),
+    )
+    return popen_calls
+
+
+def _linux_fake_proc(returncode=0, timeout=False):
+    class FakeProc:
+        def __init__(self):
+            self.returncode = None
+            self.wait_calls = []
+
+        def wait(self, timeout=None):
+            self.wait_calls.append(timeout)
+            if timeout_flag:
+                raise subprocess.TimeoutExpired("pkexec apt-get install", timeout or 600)
+            self.returncode = returncode
+            return returncode
+
+    timeout_flag = timeout
+    return FakeProc()
+
+
+def test_linux_update_exit_zero(api, monkeypatch):
+    proc = _linux_fake_proc(returncode=0)
+    popen_calls = _setup_linux_update(api, monkeypatch, proc)
+    assert api.download_update() == {"started": True}
+    final = _wait_for_update_download(api)
+    assert final["done"] is True
+    assert final["running"] is False
+    assert final["error"] is None
+    assert final["message"] == "Updated. Restart StreamGet."
+    assert final["restart_required"] is True
+    assert final["path"].endswith("StreamGet_Linux.deb")
+    assert proc.wait_calls == [600]
+    assert popen_calls[0][0][:4] == ["/usr/bin/pkexec", "/usr/bin/apt-get", "install", "-y"]
+    assert popen_calls[0][0][4].endswith("StreamGet_Linux.deb")
+
+
+def test_linux_update_exit_nonzero(api, monkeypatch):
+    proc = _linux_fake_proc(returncode=1)
+    _setup_linux_update(api, monkeypatch, proc)
+    assert api.download_update() == {"started": True}
+    final = _wait_for_update_download(api)
+    assert final["done"] is False
+    assert final["running"] is False
+    assert final["error"] == "Update cancelled or failed (exit 1)."
+    assert final["restart_required"] is True
+    assert proc.wait_calls == [600]
+
+
+def test_linux_update_installer_timeout(api, monkeypatch):
+    proc = _linux_fake_proc(timeout=True)
+    _setup_linux_update(api, monkeypatch, proc)
+    assert api.download_update() == {"started": True}
+    final = _wait_for_update_download(api)
+    assert final["done"] is True
+    assert final["running"] is False
+    assert final["error"] is None
+    assert final["message"] == "Installer still running. Restart StreamGet when it finishes."
+    assert final["restart_required"] is True
+
+
+def test_fetch_info_nonzero_na_title_returns_error(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+
+    def fake_run(args, **kwargs):
+        return _FakeRunResult(
+            stdout="NA\x1fNA\x1fNA\x1fNA\x1f823\n",
+            stderr="ERROR: Video unavailable\n",
+            returncode=1,
+        )
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/playlist?list=PLabc123")
+    assert result["error"] is not None
+    assert "ERROR: Video unavailable" in result["error"]
+    assert result["title"] is None
+    assert result["count"] is None
+
+
+def test_fetch_info_nonzero_real_title_keeps_success(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+
+    def fake_run(args, **kwargs):
+        return _FakeRunResult(
+            stdout="Real Title\x1fSome Uploader\x1f65\x1fhttps://example.com/t.jpg\x1fNA\n",
+            stderr="WARNING: something odd happened\n",
+            returncode=1,
+        )
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/watch?v=abc123")
+    assert result["error"] is None
+    assert result["title"] == "Real Title"
+    log_lines = api.get_logs(0)["lines"]
+    assert any("WARNING: something odd" in line for line in log_lines)
+
+
+def test_make_request_filters_kwargs_by_dataclass_fields(api, tmp_path, monkeypatch):
+    from dataclasses import dataclass, field as dc_field
+
+    @dataclass
+    class FakeRequest:
+        url: str
+        save_dir: Path
+        quality: str = "1080"
+        container: str = "mp4"
+        playlist_start: object = None
+        playlist_end: object = None
+        ytdlp_cmd: list = dc_field(default_factory=list)
+        ffmpeg_path: object = None
+        embed_thumbnail: bool = False
+        # No embed_subtitles / no_playlist: older engine compatibility.
+
+    monkeypatch.setattr(web_api, "DownloadRequest", FakeRequest)
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    item = _audit_item(
+        api, tmp_path, 1, embed_thumbnail=True, embed_subtitles=True, mode="video"
+    )
+    req = api._make_request(item)
+    assert req.url == item.url
+    assert req.ytdlp_cmd == ["yt-dlp"]
+    # Supported flag is kept; unsupported flags are dropped by filtering.
+    assert req.embed_thumbnail is True
+    assert not hasattr(req, "embed_subtitles")
+    assert not hasattr(req, "no_playlist")
+
+
+def test_pause_starting_item_is_consumed(api, tmp_path):
+    item = _audit_item(api, tmp_path, 1)
+    item.status = "downloading"
+    api._active_id = 1
+    engine = web_api.DownloaderEngine(lambda event: None)
+    api._active_engine = engine
+    # Engine not yet entered download(): no active pause event registered.
+    assert engine.pause() is False
+
+    assert api.pause_item(1) is True
+    assert api._paused is True
+    assert item.status == "paused"
+    assert item.pause_event.is_set() is False
+    log_lines = api.get_logs(0)["lines"]
+    assert not any("Pause is not supported" in line for line in log_lines)
+
+    # Early resume before registration also works via the same event.
+    assert api.resume_item(1) is True
+    assert api._paused is False
+    assert item.pause_event.is_set() is True
+    assert item.status == "downloading"
+
+
+def test_pause_queued_item_pending_then_consumed_on_start(api, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    item = _audit_item(api, tmp_path, 1)
+    assert api.pause_item(1) is True
+    assert item.pause_pending is True
+    assert item.status == "queued"
+    assert not any(
+        "Pause is not supported" in line for line in api.get_logs(0)["lines"]
+    )
+
+    recorded = []
+
+    class FakeEngine:
+        def __init__(self, on_event):
+            self.on_event = on_event
+
+        def pause(self):
+            return False
+
+        def resume(self):
+            return False
+
+        def download(self, req, cancel_event, pause_event=None):
+            recorded.append(pause_event.is_set() if pause_event is not None else None)
+            deadline = time.time() + 5
+            while (
+                pause_event is not None
+                and not pause_event.is_set()
+                and not cancel_event.is_set()
+                and time.time() < deadline
+            ):
+                time.sleep(0.02)
+            return SimpleNamespace(ok=False, succeeded=0, files=[], errors=[], returncode=None)
+
+    monkeypatch.setattr(web_api, "DownloaderEngine", FakeEngine)
+    monkeypatch.setattr(api, "_make_request", lambda it: object())
+    with api.lock:
+        api._start_next_locked()
+
+    deadline = time.time() + 5
+    while not recorded and time.time() < deadline:
+        time.sleep(0.02)
+    # The engine saw the pause event already cleared at entry.
+    assert recorded == [False]
+    assert api._paused is True
+    assert item.status == "paused"
+    # Release the fake worker so the test ends cleanly.
+    assert api.resume_item(1) is True
+
+
+def _poll_install_done(api, timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not api.install_state.get("running"):
+            break
+        time.sleep(0.05)
+
+
+def test_start_install_winget_timeout(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = ["installing\n"]
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("winget", timeout or 600)
+
+    proc = FakeProc()
+    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: proc)
+    api.start_install()
+    _poll_install_done(api)
+    assert api.install_state.get("running") is False
+    assert api.install_state.get("done") is False
+    assert "timed out" in str(api.install_state.get("error"))
+    assert "winget" in str(api.install_state.get("error"))
+    assert proc.terminated is True
+
+
+def test_start_install_winget_cancel_terminates(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
+
+    def gen():
+        yield "first\n"
+        api._install_cancel.set()
+        yield "second\n"
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = gen()
+            self.terminated = False
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout=None):
+            return -15
+
+    proc = FakeProc()
+    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: proc)
+    api.start_install()
+    _poll_install_done(api)
+    assert proc.terminated is True
+    assert api.install_state.get("running") is False
+    assert api.install_state.get("done") is False
+    assert "cancel" in str(api.install_state.get("error")).lower()
+
+
+def test_write_start_menu_shortcut_failure_and_timeout(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    lnk = tmp_path / "Menu" / "StreamGet.lnk"
+    target = tmp_path / "StreamGet.exe"
+    monkeypatch.setattr(web_api, "_start_menu_lnk", lambda: lnk)
+
+    monkeypatch.setattr(
+        web_api.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=1, stdout="", stderr=""),
+    )
+    result = web_api._write_start_menu_shortcut(target)
+    assert result["ok"] is False
+    assert "shortcut" in result["error"].lower()
+
+    def boom(*args, **kwargs):
+        raise subprocess.TimeoutExpired("powershell", 60)
+
+    monkeypatch.setattr(web_api.subprocess, "run", boom)
+    result2 = web_api._write_start_menu_shortcut(target)
+    assert result2["ok"] is False
+    assert "timed out" in result2["error"]
+
+    monkeypatch.setattr(
+        web_api.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    assert web_api._write_start_menu_shortcut(target) == {"ok": True}
+
+
+def test_meta_fetch_falls_back_when_direct_thumb_raises(api, tmp_path, monkeypatch):
+    item = _audit_item(api, tmp_path, 1)
+    thumb_file = tmp_path / "thumb.jpg"
+    thumb_file.write_bytes(b"img")
+    calls = []
+
+    def boom(url, thumb):
+        calls.append(("direct", thumb))
+        raise RuntimeError("direct failed")
+
+    def fake_fallback(it):
+        calls.append(("fallback", it.url))
+        return (str(thumb_file), "Fallback Title")
+
+    monkeypatch.setattr(api, "_download_thumb_url", boom)
+    monkeypatch.setattr(api, "_fetch_thumb_via_ytdlp", fake_fallback)
+    api._start_meta_fetch(item, "https://example.com/thumb.jpg")
+
+    deadline = time.time() + 5
+    while time.time() < deadline and not item.thumb_path:
+        time.sleep(0.02)
+    assert item.thumb_path == str(thumb_file)
+    assert item.title == "Fallback Title"
+    assert [c[0] for c in calls] == ["direct", "fallback"]
+    assert any("Thumbnail download failed" in line for line in api.get_logs(0)["lines"])
+
+
+def test_start_next_missing_tool_queue_is_iterative(api, tmp_path, monkeypatch):
+    for i in range(1, 601):
+        _audit_item(api, tmp_path, i)
+    monkeypatch.setattr(api, "_make_request", lambda it: None)
+    with api.lock:
+        api._start_next_locked()
+    assert api._active_id is None
+    assert all(it.status == "failed" for it in api.items)
+
+
+def test_get_state_reads_replaced_update_download_dict(api):
+    api._update_download = {
+        "running": True,
+        "percent": 42,
+        "message": "Downloading",
+        "done": False,
+        "error": None,
+        "path": "",
+        "restart_required": False,
+    }
+    state = api.get_state()
+    assert state["update"]["download"]["running"] is True
+    assert state["update"]["download"]["percent"] == 42
+    state["update"]["download"]["percent"] = 0
+    assert api._update_download["percent"] == 42
+
+
+def test_update_cache_concurrent_saves_are_atomic(api):
+    import threading
+
+    def save_one(i):
+        for _ in range(5):
+            web_api._save_update_cache(f'"e{i}"', {"available": False, "latest": str(i)})
+
+    threads = [threading.Thread(target=save_one, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    loaded = web_api._load_update_cache()
+    assert loaded is not None
+    assert loaded["etag"].strip('"').startswith("e")
+    leftovers = [
+        p for p in web_api._update_cache_path().parent.iterdir() if ".tmp" in p.name
+    ]
+    assert leftovers == []
+
+
+def test_download_update_thread_start_failure_resets_state(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+
+    class FakeThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("cannot start thread")
+
+    monkeypatch.setattr(web_api.threading, "Thread", FakeThread)
+    result = api.download_update()
+    assert "error" in result
+    assert "cannot start thread" in result["error"]
+    with api._update_download_lock:
+        state = dict(api._update_download)
+    assert state["running"] is False
+    assert state["done"] is False
+    assert "cannot start thread" in str(state["error"])

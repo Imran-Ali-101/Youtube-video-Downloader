@@ -27,6 +27,10 @@
   --border: #d5e1ee;
   --text: #10222f;
   --dim: #5b7288;
+  /* Darker accents: the cyan/mint pair is ~2:1 on these light surfaces —
+     accent1 is used as a text colour for pills and status labels. */
+  --accent1: #00709b;
+  --accent2: #0e8f63;
   --accent-grad: linear-gradient(90deg, var(--accent1), var(--accent2));
   --danger: #d13438;
   --success: #178a4c;
@@ -291,6 +295,8 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
   position: relative;
 }
 .preview-thumbwrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+/* author display:block beats the UA [hidden] rule — hide it explicitly */
+.preview-thumbwrap img[hidden] { display: none; }
 .thumb-ph-lg {
   position: absolute; inset: 0;
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;

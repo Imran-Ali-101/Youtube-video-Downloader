@@ -20,10 +20,43 @@ YTDLP_URLS = {
     "Darwin": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
 }
 
+FFMPEG_LINUX_URL_TEMPLATE = (
+    "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"
+)
+
 FFMPEG_URLS = {
     "Windows": "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-    "Linux": "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
+    # Default Linux build (amd64). Use ffmpeg_url() to resolve per-architecture URLs.
+    "Linux": FFMPEG_LINUX_URL_TEMPLATE.format(arch="amd64"),
 }
+
+# johnvansickle.com static builds: amd64, arm64, armhf.
+_FFMPEG_LINUX_ARCHES = {
+    "x86_64": "amd64",
+    "amd64": "amd64",
+    "aarch64": "arm64",
+    "arm64": "arm64",
+    "armv7l": "armhf",
+    "armv6l": "armhf",
+    "armhf": "armhf",
+}
+
+
+def ffmpeg_linux_arch(machine: str | None = None) -> str:
+    """Map a platform.machine() value to a johnvansickle.com build arch."""
+    if machine is None:
+        machine = platform.machine()
+    return _FFMPEG_LINUX_ARCHES.get((machine or "").lower(), "amd64")
+
+
+def ffmpeg_url(system: str | None = None, machine: str | None = None) -> str | None:
+    """Return the download URL for ffmpeg on system, architecture-aware on Linux."""
+    if system is None:
+        system = platform.system()
+    if system == "Linux":
+        return FFMPEG_LINUX_URL_TEMPLATE.format(arch=ffmpeg_linux_arch(machine))
+    return FFMPEG_URLS.get(system)
+
 
 ProgressCb = Callable[[int | None, str], None]
 
@@ -250,6 +283,57 @@ def webview_available() -> bool:
     return True
 
 
+# Legacy manylinux tag aliases mapped to the (major, minor) glibc they require.
+_LEGACY_MANYLINUX = {
+    "manylinux1": (2, 5),
+    "manylinux2010": (2, 12),
+    "manylinux2014": (2, 17),
+}
+
+
+def _parse_manylinux(tag: str) -> tuple[int, int, str] | None:
+    """Parse a manylinux tag into (glibc_major, glibc_minor, arch), or None."""
+    for legacy, (major, minor) in _LEGACY_MANYLINUX.items():
+        if tag.startswith(legacy + "_"):
+            arch = tag[len(legacy) + 1 :]
+            return (major, minor, arch) if arch else None
+    if not tag.startswith("manylinux_"):
+        return None
+    parts = tag[len("manylinux_") :].split("_", 2)
+    if len(parts) != 3:
+        return None
+    try:
+        major, minor = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    arch = parts[2]
+    if not arch:
+        return None
+    return major, minor, arch
+
+
+def _manylinux_arch(machine: str | None = None) -> str:
+    """Map a platform.machine() value to a manylinux arch suffix."""
+    if machine is None:
+        machine = platform.machine()
+    return {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "armv7l": "armv7l",
+    }.get((machine or "").lower(), "x86_64")
+
+
+def _host_platform_tag(windows: bool | None = None) -> str:
+    """Compute the wheel platform tag for this host."""
+    if windows is None:
+        windows = sys.platform.startswith("win")
+    if windows:
+        return "win_amd64"
+    return f"manylinux_2_17_{_manylinux_arch()}"
+
+
 def _select_wheel(filenames: list[str], *, python_tag: str, platform_tag: str) -> str | None:
     """Select best wheel filename for host python/platform.
 
@@ -268,13 +352,20 @@ def _select_wheel(filenames: list[str], *, python_tag: str, platform_tag: str) -
         pytag, abitag, plat = parts[-3], parts[-2], parts[-1]
         return pytag.split("."), abitag.split("."), plat
 
+    host_manylinux = _parse_manylinux(platform_tag)
+
     def platform_ok(plat: str) -> bool:
         if plat == "any":
             return True
         if plat == platform_tag:
             return True
-        if platform_tag.startswith("manylinux") and "manylinux" in plat and plat.endswith("x86_64"):
-            return True
+        wheel_manylinux = _parse_manylinux(plat)
+        if host_manylinux is not None and wheel_manylinux is not None:
+            host_major, host_minor, host_arch = host_manylinux
+            wheel_major, wheel_minor, wheel_arch = wheel_manylinux
+            # Same arch and the wheel requires no newer glibc than the host has.
+            if wheel_arch == host_arch and (wheel_major, wheel_minor) <= (host_major, host_minor):
+                return True
         return False
 
     best_name: str | None = None
@@ -543,12 +634,19 @@ def _strip_sdist_prefix(name: str, prefix: str | None) -> str:
     return n
 
 
+def _import_webview():
+    """Import and return the webview module (kept separate so tests can mock it)."""
+    import webview  # noqa: F401
+
+    return webview
+
+
 def install_webview_stack(on_progress: ProgressCb | None = None, cancel: Callable[[], bool] | None = None) -> Path:
     # Packages: always pywebview + bottle + proxy_tools + typing_extensions.
     # On Windows also pythonnet + clr_loader + cffi + pycparser (WebView2/.NET backend).
     # Linux/macOS GTK/Qt/objc backends are system-provided (not pip-installed here).
     python_tag = f"{sys.version_info.major}{sys.version_info.minor}"
-    platform_tag = "win_amd64" if sys.platform.startswith("win") else "manylinux_2_17_x86_64"
+    platform_tag = _host_platform_tag()
     packages: list[tuple[str, str, str]] = [
         ("pywebview", python_tag, platform_tag),
         ("bottle", python_tag, platform_tag),
@@ -567,6 +665,7 @@ def install_webview_stack(on_progress: ProgressCb | None = None, cancel: Callabl
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     total = len(packages)
+    pending_markers: list[Path] = []
     for i, (package, py_tag, plat_tag) in enumerate(packages, start=1):
         marker = dest_dir / f".installed-{package}"
         if marker.exists():
@@ -600,10 +699,9 @@ def install_webview_stack(on_progress: ProgressCb | None = None, cancel: Callabl
             artifact_path.unlink(missing_ok=True)
         except Exception:
             pass
-        try:
-            marker.write_text("ok\n", encoding="utf-8")
-        except Exception:
-            pass
+        # Defer marker writes until after `import webview` succeeds, so a failed
+        # verification never makes a later retry skip the downloads.
+        pending_markers.append(marker)
 
     # verify
     libs = str(dest_dir)
@@ -615,9 +713,15 @@ def install_webview_stack(on_progress: ProgressCb | None = None, cancel: Callabl
     except Exception:
         pass
     try:
-        import webview  # noqa: F401
+        _import_webview()
     except Exception as e:
         raise RuntimeError(f"pywebview installed but could not be imported: {e}") from e
+
+    for marker in pending_markers:
+        try:
+            marker.write_text("ok\n", encoding="utf-8")
+        except Exception:
+            pass
 
     if on_progress:
         on_progress(100, "WebView stack installed.")
@@ -651,9 +755,12 @@ def check_webview2() -> bool | None:
     # check directories
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     candidates = [
         Path(pf86) / "Microsoft" / "EdgeWebView" / "Application",
         Path(pf) / "Microsoft" / "EdgeWebView" / "Application",
+        # Per-user installs land under %LOCALAPPDATA%.
+        Path(local) / "Microsoft" / "EdgeWebView" / "Application",
     ]
     for base in candidates:
         try:
@@ -666,14 +773,22 @@ def check_webview2() -> bool | None:
                         return True
         except Exception:
             pass
-    # registry
+    # registry (machine-wide and per-user)
     try:
         import winreg  # type: ignore
-        key_path = r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
-            pv, _ = winreg.QueryValueEx(key, "pv")
-            if pv:
-                return True
+        client_key = r"SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+        checks = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"),
+            (winreg.HKEY_CURRENT_USER, client_key),
+        ]
+        for root, key_path in checks:
+            try:
+                with winreg.OpenKey(root, key_path) as key:
+                    pv, _ = winreg.QueryValueEx(key, "pv")
+                    if pv:
+                        return True
+            except Exception:
+                continue
     except Exception:
         pass
     return False
@@ -855,7 +970,7 @@ def install_ffmpeg(
 ) -> Path:
     """Download and install ffmpeg into the managed bin directory."""
     system = platform.system()
-    url = FFMPEG_URLS.get(system)
+    url = ffmpeg_url(system)
     if not url:
         raise RuntimeError(
             "Unsupported platform. Please install ffmpeg manually and restart StreamGet."

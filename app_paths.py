@@ -201,4 +201,9 @@ def libs_dir() -> Path:
 def child_env() -> dict:
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    # Ensure the yt-dlp child emits UTF-8 so the parent (decoding as UTF-8)
+    # can reliably parse non-ASCII paths from STREAMGET_FILE markers on Windows,
+    # where the default console/stdio encoding is often a legacy code page.
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     return env

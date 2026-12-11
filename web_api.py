@@ -10,6 +10,7 @@ lock; JS polls `get_state()`.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import html
 import inspect
@@ -25,7 +26,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,7 @@ from deps import find_ffmpeg, ytdlp_command
 from engine import DownloadRequest, DownloaderEngine, Event
 
 _INFO_TEMPLATE = "%(title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(playlist_count)s"
+_PLAYLIST_INFO_TEMPLATE = "%(playlist_title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(playlist_count)s"
 _ALLOWED_QUALITIES = {"best", "4320", "2160", "1440", "1080", "720", "480", "360"}
 _ALLOWED_CONTAINERS = {"mp4", "webm", "best"}
 _THUMB_MIME = {
@@ -114,6 +116,42 @@ def _float_or_none(value) -> float | None:
         return None
 
 
+def _str_or_none(value) -> str | None:
+    """Return stripped text, or None for missing markers (NA/NONE/NULL/N/A/empty)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.upper() in {"NA", "NONE", "NULL", "N/A"}:
+        return None
+    return text
+
+
+def _wait_bounded(proc, timeout: float):
+    """Wait for a process with a timeout, tolerating fakes without a timeout arg.
+
+    Re-raises subprocess.TimeoutExpired from the real (bounded) wait.
+    """
+    wait = getattr(proc, "wait", None)
+    if not callable(wait):
+        return getattr(proc, "returncode", None)
+    try:
+        params = inspect.signature(wait).parameters
+    except Exception:
+        params = {}
+    accepts_timeout = "timeout" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_timeout:
+        return wait(timeout=timeout)
+    if params:
+        # Introspectable wait() with no timeout parameter (simple fakes).
+        return wait()
+    try:
+        return wait(timeout=timeout)
+    except TypeError:
+        return wait()
+
+
 def _parse_info_output(text: str | None) -> dict[str, Any] | None:
     """Parse the first unit-separator template line from yt-dlp --print output."""
     if not text:
@@ -129,11 +167,11 @@ def _parse_info_output(text: str | None) -> dict[str, Any] | None:
         duration = _float_or_none(duration_raw)
         count = _int_or_none(count_raw)
         return {
-            "title": title,
-            "uploader": uploader,
+            "title": _str_or_none(title),
+            "uploader": _str_or_none(uploader),
             "duration": duration,
             "duration_label": _fmt_duration(duration),
-            "thumbnail": thumbnail,
+            "thumbnail": _str_or_none(thumbnail),
             "count": count,
             "playlist_count": count,
         }
@@ -454,36 +492,49 @@ def _update_cache_path() -> Path:
     return _resolve_app_data_dir() / "update_cache.json"
 
 
+_UPDATE_CACHE_LOCK = threading.Lock()
+
+
 def _load_update_cache() -> dict | None:
     try:
-        path = _update_cache_path()
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return None
-        if not isinstance(data.get("result"), dict):
-            return None
-        etag = data.get("etag")
-        return {
-            "etag": str(etag) if etag else None,
-            "result": data.get("result"),
-            "saved_at": str(data.get("saved_at") or ""),
-        }
+        with _UPDATE_CACHE_LOCK:
+            path = _update_cache_path()
+            if not path.exists():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return None
+            if not isinstance(data.get("result"), dict):
+                return None
+            etag = data.get("etag")
+            return {
+                "etag": str(etag) if etag else None,
+                "result": data.get("result"),
+                "saved_at": str(data.get("saved_at") or ""),
+            }
     except Exception:
         return None
 
 
 def _save_update_cache(etag, result) -> None:
     try:
-        path = _update_cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "etag": str(etag) if etag else None,
-            "result": result if isinstance(result, dict) else dict(result),
-            "saved_at": datetime.now(timezone.utc).isoformat(),
-        }
-        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with _UPDATE_CACHE_LOCK:
+            path = _update_cache_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "etag": str(etag) if etag else None,
+                "result": result if isinstance(result, dict) else dict(result),
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+            }
+            tmp_path = path.parent / f".{path.name}.tmp{os.getpid()}-{threading.get_ident()}"
+            try:
+                tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                os.replace(tmp_path, path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -618,9 +669,12 @@ def _shortcut_ps(lnk: Path, target: Path) -> str:
     )
 
 
-def _write_start_menu_shortcut(target: Path) -> None:
-    lnk = _start_menu_lnk()
-    lnk.parent.mkdir(parents=True, exist_ok=True)
+def _write_start_menu_shortcut(target: Path) -> dict:
+    try:
+        lnk = _start_menu_lnk()
+        lnk.parent.mkdir(parents=True, exist_ok=True)
+    except Exception as exc:
+        return {"ok": False, "error": f"Could not create Start Menu shortcut: {exc}"}
     # Unconditionally delete stale shortcut first so it can never keep pointing
     # at an old/downloaded location.
     try:
@@ -628,12 +682,27 @@ def _write_start_menu_shortcut(target: Path) -> None:
     except Exception:
         pass
     ps = _shortcut_ps(lnk, target)
-    subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
-        capture_output=True,
-        timeout=60,
-        **subprocess_no_window(),
-    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+            capture_output=True,
+            timeout=60,
+            **subprocess_no_window(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "ok": False,
+            "error": f"Could not create Start Menu shortcut (timed out): {exc}",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"Could not create Start Menu shortcut: {exc}"}
+    returncode = getattr(result, "returncode", 0)
+    if returncode not in (0, None):
+        return {
+            "ok": False,
+            "error": f"Could not create Start Menu shortcut (powershell exit {returncode}).",
+        }
+    return {"ok": True}
 
 
 def _registry_key_missing() -> bool:
@@ -688,7 +757,14 @@ def _install_copy_and_shortcut(src: Path, dest: Path) -> dict:
             pass
         # If dest is locked by another running instance, keep the app usable.
         raise
-    _write_start_menu_shortcut(dest)
+    shortcut_result = _write_start_menu_shortcut(dest)
+    if isinstance(shortcut_result, dict) and not shortcut_result.get("ok", True):
+        return {
+            "ok": False,
+            "installed": False,
+            "error": shortcut_result.get("error")
+            or "Could not create Start Menu shortcut.",
+        }
     _write_uninstall_registry(dest)
     return {"ok": True, "installed": True, "location": str(dest.parent)}
 
@@ -725,6 +801,7 @@ class _Item:
     added_at: datetime = field(default_factory=lambda: datetime.now())
     cancel_event: threading.Event = field(default_factory=threading.Event)
     pause_event: threading.Event = field(default_factory=lambda: _set_pause_event())
+    pause_pending: bool = False
 
 
 def _set_pause_event() -> threading.Event:
@@ -912,21 +989,35 @@ class Api:
             "notes": "",
             "error": None,
         }
-        download_state = getattr(self, "_update_download", None) or {
-            "running": False,
-            "percent": None,
-            "message": "",
-            "done": False,
-            "error": None,
-            "path": "",
-            "restart_required": False,
-        }
         download_lock = getattr(self, "_update_download_lock", None)
         if download_lock is not None:
             with download_lock:
-                snapshot["update"]["download"] = dict(download_state)
+                # Read the attribute inside the lock: download_update()
+                # replaces the whole dict under this lock, so a reference
+                # captured beforehand could be stale.
+                current_download = getattr(self, "_update_download", None) or {
+                    "running": False,
+                    "percent": None,
+                    "message": "",
+                    "done": False,
+                    "error": None,
+                    "path": "",
+                    "restart_required": False,
+                }
+                snapshot["update"]["download"] = dict(current_download)
         else:
-            snapshot["update"]["download"] = dict(download_state)
+            snapshot["update"]["download"] = dict(
+                getattr(self, "_update_download", None)
+                or {
+                    "running": False,
+                    "percent": None,
+                    "message": "",
+                    "done": False,
+                    "error": None,
+                    "path": "",
+                    "restart_required": False,
+                }
+            )
         try:
             snapshot["install_info"] = self.install_info()
         except Exception:
@@ -957,8 +1048,10 @@ class Api:
                 **empty,
                 "error": "yt-dlp is not installed yet. Open Settings & Paths to install tools.",
             }
-        args = [*cmd, "--skip-download", "--no-warnings", "--print", _INFO_TEMPLATE]
-        if _is_playlist_url(clean_url):
+        is_playlist = _is_playlist_url(clean_url)
+        info_template = _PLAYLIST_INFO_TEMPLATE if is_playlist else _INFO_TEMPLATE
+        args = [*cmd, "--skip-download", "--no-warnings", "--print", info_template]
+        if is_playlist:
             args.append("--flat-playlist")
         args += ["--", clean_url]
 
@@ -999,15 +1092,26 @@ class Api:
         parsed = _parse_info_output(_decode_output(getattr(result, "stdout", "")))
         if parsed is not None:
             count = parsed.get("count")
-            return {
-                "title": parsed.get("title") or None,
-                "uploader": parsed.get("uploader") or None,
-                "duration_label": parsed.get("duration_label") or "",
-                "thumbnail": parsed.get("thumbnail") or None,
-                "is_playlist": bool(_is_playlist_url(clean_url) or (count and int(count) > 1)),
-                "count": count,
-                "error": None,
-            }
+            clean_title = _str_or_none(parsed.get("title"))
+            returncode = getattr(result, "returncode", 0)
+            try:
+                nonzero_exit = returncode is not None and int(returncode) != 0
+            except Exception:
+                nonzero_exit = bool(returncode)
+            # A non-zero exit with no real title is a failure, not a success
+            # with NA fields: fall through to the error-line handling below.
+            if not (nonzero_exit and clean_title is None):
+                if nonzero_exit:
+                    _log_tail(getattr(result, "stderr", ""), getattr(result, "stdout", ""))
+                return {
+                    "title": clean_title,
+                    "uploader": _str_or_none(parsed.get("uploader")),
+                    "duration_label": parsed.get("duration_label") or "",
+                    "thumbnail": _str_or_none(parsed.get("thumbnail")),
+                    "is_playlist": bool(_is_playlist_url(clean_url) or (count and int(count) > 1)),
+                    "count": count,
+                    "error": None,
+                }
 
         error_line = _last_error_warning_line(
             getattr(result, "stderr", ""), getattr(result, "stdout", "")
@@ -1051,11 +1155,25 @@ class Api:
         if container not in _ALLOWED_CONTAINERS:
             container = "mp4"
         save_raw = str(payload.get("save_dir") or cfg.get("last_folder") or "").strip()
-        save_dir = Path(save_raw) if save_raw else Path.home() / "Videos"
+        save_dir = Path(save_raw).expanduser() if save_raw else Path.home() / "Videos"
         try:
             save_dir.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+        except Exception as exc:
+            return {
+                "error": f"Save folder is not usable: {save_dir} ({exc}). "
+                "Choose a writable folder."
+            }
+        try:
+            if not save_dir.is_dir():
+                return {
+                    "error": f"Save folder is not usable: {save_dir} is not a folder. "
+                    "Choose a writable folder."
+                }
+        except Exception as exc:
+            return {
+                "error": f"Save folder is not usable: {save_dir} ({exc}). "
+                "Choose a writable folder."
+            }
 
         info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
         title = str(info.get("title") or "").strip() or None
@@ -1091,13 +1209,18 @@ class Api:
         def worker() -> None:
             found_path = ""
             found_title = None
-            try:
-                if thumb_url:
+            if thumb_url:
+                try:
                     found_path = self._download_thumb_url(item.url, thumb_url)
-                if not found_path:
+                except Exception as exc:
+                    self._log(f"Thumbnail download failed: {exc}")
+                    found_path = ""
+            if not found_path:
+                try:
                     found_path, found_title = self._fetch_thumb_via_ytdlp(item)
-            except Exception:
-                found_path = found_path or ""
+                except Exception as exc:
+                    self._log(f"Thumbnail fetch failed: {exc}")
+                    found_path = found_path or ""
             with self.lock:
                 if found_title and not item.title:
                     item.title = found_title
@@ -1178,7 +1301,7 @@ class Api:
         cmd = ytdlp_command()
         if not cmd:
             return None
-        base_kwargs = dict(
+        candidate_kwargs = dict(
             url=item.url,
             save_dir=item.save_dir,
             quality=item.quality,
@@ -1187,16 +1310,31 @@ class Api:
             playlist_end=item.playlist_end,
             ytdlp_cmd=cmd,
             ffmpeg_path=find_ffmpeg(),
+            embed_thumbnail=item.embed_thumbnail,
+            embed_subtitles=item.embed_subtitles,
+            no_playlist=(item.mode != "playlist"),
         )
+        # Compatibility: an older engine's DownloadRequest may not accept
+        # every flag. Keep only the kwargs it actually declares (instead of
+        # a blind TypeError retry that drops every flag), so supported
+        # flags such as embed_thumbnail are never lost.
+        allowed_fields: set[str] | None = None
         try:
-            return DownloadRequest(
-                embed_thumbnail=item.embed_thumbnail,
-                embed_subtitles=item.embed_subtitles,
-                no_playlist=(item.mode != "playlist"),
-                **base_kwargs,
-            )
-        except TypeError:
-            return DownloadRequest(**base_kwargs)
+            allowed_fields = {f.name for f in fields(DownloadRequest)}
+        except Exception:
+            try:
+                params = inspect.signature(DownloadRequest).parameters
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    allowed_fields = set(candidate_kwargs)
+                else:
+                    allowed_fields = set(params) - {"self"}
+            except Exception:
+                allowed_fields = None
+        if allowed_fields is not None:
+            candidate_kwargs = {
+                key: value for key, value in candidate_kwargs.items() if key in allowed_fields
+            }
+        return DownloadRequest(**candidate_kwargs)
 
     @staticmethod
     def _call_download(engine, req, cancel_event, pause_event):
@@ -1211,63 +1349,73 @@ class Api:
     def _start_next_locked(self) -> None:
         if self._active_id is not None:
             return
-        next_item = None
-        for candidate in self.items:
-            if candidate.status == "queued":
-                next_item = candidate
-                break
-        if next_item is None:
-            self._active_engine = None
-            return
+        # Iterative loop (not recursion): a long queue of items that all
+        # fail immediately (e.g. yt-dlp missing) must not grow the stack.
+        while True:
+            next_item = None
+            for candidate in self.items:
+                if candidate.status == "queued":
+                    next_item = candidate
+                    break
+            if next_item is None:
+                self._active_engine = None
+                return
 
-        item = next_item
-        item.cancel_event = threading.Event()
-        item.pause_event = _set_pause_event()
-        item.status = "downloading"
-        item.status_text = "Starting…"
-        item.files = []
-        item.errors = []
-        item.percent = None
-        item.speed = ""
-        item.eta = ""
-        item.current_file = ""
-        self._active_id = item.item_id
-        self._paused = False
+            item = next_item
+            item.cancel_event = threading.Event()
+            item.pause_event = _set_pause_event()
+            pending_pause = bool(getattr(item, "pause_pending", False))
+            item.pause_pending = False
+            if pending_pause:
+                # Consume a pause requested while queued/starting: the
+                # engine's initial pause gate sees the cleared event.
+                item.pause_event.clear()
+            item.status = "paused" if pending_pause else "downloading"
+            item.status_text = "Paused" if pending_pause else "Starting…"
+            item.files = []
+            item.errors = []
+            item.percent = None
+            item.speed = ""
+            item.eta = ""
+            item.current_file = ""
+            self._active_id = item.item_id
+            self._paused = pending_pause
 
-        req = self._make_request(item)
-        if req is None:
-            self._log("yt-dlp was not found. Open Settings & Paths to install tools.")
-            item.status = "failed"
-            item.status_text = "yt-dlp not found. Run setup in Settings & Paths."
-            item.errors = ["yt-dlp not found — run setup"]
-            self._active_id = None
-            self._active_engine = None
-            if not self._stop_all:
-                self._start_next_locked()
-            return
+            req = self._make_request(item)
+            if req is None:
+                self._log("yt-dlp was not found. Open Settings & Paths to install tools.")
+                item.status = "failed"
+                item.status_text = "yt-dlp not found. Run setup in Settings & Paths."
+                item.errors = ["yt-dlp not found — run setup"]
+                self._active_id = None
+                self._active_engine = None
+                if self._stop_all:
+                    return
+                continue
 
-        item_id = item.item_id
+            item_id = item.item_id
 
-        def on_event(event: Event) -> None:
-            self._handle_engine_event(item_id, event)
+            def on_event(event: Event) -> None:
+                self._handle_engine_event(item_id, event)
 
-        engine = DownloaderEngine(on_event)
-        self._active_engine = engine
-        cancel_event = item.cancel_event
-        pause_event = item.pause_event
+            engine = DownloaderEngine(on_event)
+            self._active_engine = engine
+            cancel_event = item.cancel_event
+            pause_event = item.pause_event
 
-        def worker() -> None:
+            def worker() -> None:
+                try:
+                    result = self._call_download(engine, req, cancel_event, pause_event)
+                except Exception as exc:
+                    self._fail_item(item_id, str(exc))
+                    return
+                self._finish_item(item_id, result)
+
             try:
-                result = self._call_download(engine, req, cancel_event, pause_event)
+                threading.Thread(target=worker, daemon=True).start()
             except Exception as exc:
                 self._fail_item(item_id, str(exc))
-                return
-            self._finish_item(item_id, result)
-
-        try:
-            threading.Thread(target=worker, daemon=True).start()
-        except Exception as exc:
-            self._fail_item(item_id, str(exc))
+            return
 
     def _progress_text(self, item: _Item, paused: bool | None = None) -> str:
         if paused is None:
@@ -1341,6 +1489,13 @@ class Api:
                     self._start_next_locked()
 
     def _finish_item(self, item_id: int, result: Any) -> None:
+        # Phase 1 (under lock): update item state, snapshot everything the
+        # history/open I/O needs, and advance the queue. Disk I/O and
+        # open_path() happen in phase 2, after the lock is released, so the
+        # global lock is never held across them.
+        history_item: _Item | None = None
+        history_status: str | None = None
+        path_to_open: str | None = None
         with self.lock:
             item = self._item_by_id.get(item_id)
             if item is None:
@@ -1384,17 +1539,14 @@ class Api:
                     item.current_file = item.status_text
                 else:
                     item.status_text = f"Done — {succeeded} file(s) downloaded"
-                self._record_history_locked(item, status="completed")
+                history_status = "completed"
                 if item.open_after and succeeded == 1 and item.files:
-                    try:
-                        open_path(item.files[0])
-                    except Exception as exc:
-                        self._log(f"Could not open downloaded file: {exc}")
+                    path_to_open = item.files[0]
             elif succeeded > 0 and not ok:
                 item.status = "completed_with_errors"
                 first_err = item.errors[0] if item.errors else "Some items failed"
                 item.status_text = f"Completed with errors — {_shorten(first_err, 70)}"
-                self._record_history_locked(item, status="completed_with_errors")
+                history_status = "completed_with_errors"
             else:
                 item.status = "failed"
                 first_err = item.errors[0] if item.errors else "Download failed"
@@ -1403,6 +1555,11 @@ class Api:
             if item.status in {"done", "completed_with_errors"}:
                 item.percent = 100.0
 
+            if history_status is not None:
+                history_item = copy.copy(item)
+                history_item.files = list(item.files)
+                history_item.errors = list(item.errors)
+
             was_active = self._active_id == item_id
             if was_active:
                 self._active_id = None
@@ -1410,6 +1567,19 @@ class Api:
                 self._paused = False
                 if not self._stop_all:
                     self._start_next_locked()
+
+        # Phase 2 (lock released): history writes (disk I/O) and opening the
+        # downloaded file. Uses only the snapshot taken under the lock.
+        if history_item is not None and history_status is not None:
+            try:
+                self._record_history_locked(history_item, status=history_status)
+            except Exception:
+                pass
+        if path_to_open is not None:
+            try:
+                open_path(path_to_open)
+            except Exception as exc:
+                self._log(f"Could not open downloaded file: {exc}")
 
     def _record_history_locked(self, item: _Item, *, status: str) -> None:
         for path_str in item.files:
@@ -1439,57 +1609,83 @@ class Api:
     # ------------------------------------------------------------------
     def pause_item(self, item_id: int) -> bool:
         with self.lock:
-            if self._active_id != item_id:
-                return False
             item = self._item_by_id.get(item_id)
-            engine = self._active_engine
-            if item is None or engine is None:
+            if item is None:
+                return False
+            if self._active_id != item_id:
+                # Queued (not started yet): remember the pause request so
+                # _start_next_locked consumes it (cleared pause_event hits
+                # the engine's initial pause gate) instead of losing it.
+                if item.status == "queued":
+                    item.pause_pending = True
+                    item.status_text = "Paused"
+                    self._log("Download paused.")
+                    return True
                 return False
             if self._paused:
                 return True
-            try:
-                ok = bool(engine.pause())
-            except Exception:
-                ok = False
-            if ok:
-                self._paused = True
-                item.pause_event.clear()
-                item.status = "paused"
-                item.status_text = (
-                    self._progress_text(item, paused=True)
-                    if (item.percent is not None or item.speed or item.eta)
-                    else "Paused"
-                )
-                self._log("Download paused.")
-            else:
+            engine = self._active_engine
+            ok = False
+            if engine is not None:
+                try:
+                    ok = bool(engine.pause())
+                except Exception:
+                    ok = False
+            if not ok and engine is not None and getattr(engine, "pause_supported", True) is False:
                 self._log("Pause is not supported on this system for this download.")
-            return ok
+                return False
+            # Engine pause() returns False when the download is still
+            # starting (no process / pause event not registered yet).
+            # Clearing item.pause_event consumes the request: it is the
+            # very event the engine registers, and its initial pause gate
+            # waits on it before spawning yt-dlp.
+            self._paused = True
+            item.pause_event.clear()
+            item.status = "paused"
+            item.status_text = (
+                self._progress_text(item, paused=True)
+                if (item.percent is not None or item.speed or item.eta)
+                else "Paused"
+            )
+            self._log("Download paused.")
+            return True
 
     def resume_item(self, item_id: int) -> bool:
         with self.lock:
-            if self._active_id != item_id:
-                return False
             item = self._item_by_id.get(item_id)
-            engine = self._active_engine
-            if item is None or engine is None:
+            if item is None:
+                return False
+            if self._active_id != item_id:
+                if getattr(item, "pause_pending", False):
+                    item.pause_pending = False
+                    item.status_text = "Queued"
+                    self._log("Download resumed.")
+                    return True
                 return False
             if not self._paused:
                 return True
-            try:
-                ok = bool(engine.resume())
-            except Exception:
-                ok = False
-            if ok:
-                self._paused = False
-                item.pause_event.set()
-                item.status = "downloading"
-                item.status_text = (
-                    self._progress_text(item, paused=False)
-                    if (item.percent is not None or item.speed or item.eta)
-                    else "Downloading…"
-                )
-                self._log("Download resumed.")
-            return ok
+            engine = self._active_engine
+            ok = False
+            if engine is not None:
+                try:
+                    ok = bool(engine.resume())
+                except Exception:
+                    ok = False
+            if not ok and engine is not None and getattr(engine, "resume_supported", True) is False:
+                return False
+            # Still starting (engine has not registered its pause event
+            # yet): setting item.pause_event is enough -- it is the event
+            # the engine will register and wait on.
+            self._paused = False
+            item.pause_event.set()
+            item.status = "downloading"
+            item.status_text = (
+                self._progress_text(item, paused=False)
+                if (item.percent is not None or item.speed or item.eta)
+                else "Downloading…"
+            )
+            self._log("Download resumed.")
+            return True
 
     def cancel_item(self, item_id: int) -> bool:
         with self.lock:
@@ -1536,6 +1732,7 @@ class Api:
             item.current_file = ""
             item.cancel_event = threading.Event()
             item.pause_event = _set_pause_event()
+            item.pause_pending = False
             self._stop_all = False
             if self._active_id is None:
                 self._start_next_locked()
@@ -1774,13 +1971,32 @@ class Api:
                             **subprocess_no_window(),
                         )
                         rc = None
+                        winget_cancelled = False
+                        if proc.stdout is not None:
+                            for line in proc.stdout:
+                                if cancel_event.is_set():
+                                    winget_cancelled = True
+                                    try:
+                                        proc.terminate()
+                                    except Exception:
+                                        pass
+                                    break
+                                cb(None, line)
+                                self._console_append(line)
                         try:
-                            if proc.stdout is not None:
-                                for line in proc.stdout:
-                                    cb(None, line)
-                                    self._console_append(line)
-                        finally:
-                            rc = proc.wait()
+                            rc = _wait_bounded(proc, timeout=600)
+                        except subprocess.TimeoutExpired as exc:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                            raise RuntimeError(
+                                "Python install via winget timed out."
+                            ) from exc
+                        if rc is None:
+                            rc = getattr(proc, "returncode", 0)
+                        if winget_cancelled or cancel_event.is_set():
+                            raise RuntimeError("Download cancelled.")
                         if rc != 0:
                             raise RuntimeError(f"Python install failed (winget exit {rc}).")
 
@@ -2172,7 +2388,18 @@ class Api:
                 "path": "",
                 "restart_required": False,
             }
-        threading.Thread(target=self._update_download_worker, args=(asset,), daemon=True).start()
+        try:
+            threading.Thread(
+                target=self._update_download_worker, args=(asset,), daemon=True
+            ).start()
+        except Exception as exc:
+            error_text = str(exc) or "Could not start the update download."
+            with self._update_download_lock:
+                self._update_download["running"] = False
+                self._update_download["done"] = False
+                self._update_download["error"] = error_text
+                self._update_download["message"] = error_text
+            return {"error": error_text}
         return {"started": True}
 
     def _update_download_worker(self, asset: str) -> None:
@@ -2242,25 +2469,40 @@ class Api:
                     except Exception:
                         pass
                     raise ValueError("Downloaded file is not a valid update package.")
+            apply_result = None
             if asset_lower.endswith(".exe"):
-                self._apply_windows_update(final_path)
+                apply_result = self._apply_windows_update(final_path)
             elif asset_lower.endswith(".deb"):
-                self._apply_linux_update(final_path)
+                apply_result = self._apply_linux_update(final_path)
             elif sys.platform.startswith("win"):
-                self._apply_windows_update(final_path)
+                apply_result = self._apply_windows_update(final_path)
             elif sys.platform.startswith("linux"):
-                self._apply_linux_update(final_path)
+                apply_result = self._apply_linux_update(final_path)
             else:
                 raise RuntimeError("In-app update is not available on this platform.")
             with self._update_download_lock:
-                current_message = str(self._update_download.get("message") or "")
-                if current_message.startswith("Downloading"):
-                    self._update_download["message"] = f"Downloaded to {final_path}"
-                self._update_download["done"] = True
-                self._update_download["running"] = False
-                self._update_download["percent"] = 100
-                self._update_download["error"] = None
-                self._update_download["path"] = str(final_path)
+                # _apply_linux_update returns the installer exit code and
+                # records the error itself on failure; honour that instead
+                # of unconditionally marking the update complete.
+                apply_failed = (
+                    isinstance(apply_result, int)
+                    and not isinstance(apply_result, bool)
+                    and apply_result != 0
+                ) or bool(self._update_download.get("error"))
+                if apply_failed:
+                    self._update_download["running"] = False
+                    self._update_download["done"] = False
+                    if asset_lower.endswith(".deb"):
+                        self._update_download["restart_required"] = True
+                else:
+                    current_message = str(self._update_download.get("message") or "")
+                    if current_message.startswith("Downloading"):
+                        self._update_download["message"] = f"Downloaded to {final_path}"
+                    self._update_download["done"] = True
+                    self._update_download["running"] = False
+                    self._update_download["percent"] = 100
+                    self._update_download["error"] = None
+                    self._update_download["path"] = str(final_path)
         except Exception as exc:
             try:
                 if part_path is not None and part_path.exists():
@@ -2340,7 +2582,15 @@ class Api:
             except Exception:
                 pass
 
-    def _apply_linux_update(self, deb_path) -> None:
+    def _apply_linux_update(self, deb_path) -> int | None:
+        """Spawn pkexec/apt and wait for it (runs in the worker thread).
+
+        Returns the installer exit code when the installer was spawned and
+        finished, or None for the manual/timeout paths. The final state is
+        recorded here so the worker does not mark a failed/cancelled
+        installer as a successful update; get_state() stays responsive
+        because only this worker thread blocks in wait().
+        """
         deb_path_obj = Path(deb_path)
         try:
             installed_system = Path("/usr/share/streamget").exists()
@@ -2359,24 +2609,47 @@ class Api:
         except Exception:
             apt_get = None
         if (installed_system or streamget_cmd) and pkexec and apt_get:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [pkexec, apt_get, "install", "-y", str(deb_path_obj)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            with self._update_download_lock:
-                self._update_download["message"] = (
-                    "Installer started. Approve the password prompt, then restart StreamGet."
-                )
-                self._update_download["restart_required"] = True
-        else:
-            with self._update_download_lock:
-                self._update_download["message"] = (
-                    f"Downloaded to {deb_path_obj}. Install it with: sudo apt install {deb_path_obj}"
-                )
-                self._update_download["restart_required"] = True
+            try:
+                returncode = _wait_bounded(proc, timeout=600)
+            except subprocess.TimeoutExpired:
+                with self._update_download_lock:
+                    self._update_download["message"] = (
+                        "Installer still running. Restart StreamGet when it finishes."
+                    )
+                    self._update_download["error"] = None
+                    self._update_download["restart_required"] = True
+                return None
+            if returncode is None:
+                returncode = getattr(proc, "returncode", 0)
+            try:
+                returncode_int = int(returncode)
+            except Exception:
+                returncode_int = 1
+            if returncode_int == 0:
+                with self._update_download_lock:
+                    self._update_download["message"] = "Updated. Restart StreamGet."
+                    self._update_download["error"] = None
+                    self._update_download["restart_required"] = True
+            else:
+                error_text = f"Update cancelled or failed (exit {returncode_int})."
+                with self._update_download_lock:
+                    self._update_download["message"] = error_text
+                    self._update_download["error"] = error_text
+                    self._update_download["restart_required"] = True
+            return returncode_int
+        with self._update_download_lock:
+            self._update_download["message"] = (
+                f"Downloaded to {deb_path_obj}. Install it with: sudo apt install {deb_path_obj}"
+            )
+            self._update_download["restart_required"] = True
+        return None
 
     def open_url(self, url: str) -> dict:
         clean = str(url or "").strip()

@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -54,6 +55,51 @@ def _is_component(path: Path) -> bool:
     return bool(_COMPONENT_RE.search(path.name))
 
 
+def _stat_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except Exception:
+        return float("-inf")
+
+
+def _safe_max(paths: list[Path]) -> Path | None:
+    if not paths:
+        return None
+    try:
+        return max(paths, key=_stat_mtime)
+    except Exception:
+        # A file may disappear between selection and stat; fall back to a safe scan.
+        best: Path | None = None
+        best_mtime = float("-inf")
+        for p in paths:
+            try:
+                mt = p.stat().st_mtime
+            except Exception:
+                continue
+            if best is None or mt > best_mtime:
+                best = p
+                best_mtime = mt
+        return best
+
+
+def _is_countable_media(path: Path, *, start_time: float | None = None) -> bool:
+    if not path.exists() or not path.is_file():
+        return False
+    if _is_tempish(path) or _is_component(path):
+        return False
+    if path.suffix.lower() not in MEDIA_EXTS:
+        return False
+    try:
+        st = path.stat()
+    except Exception:
+        return False
+    if st.st_size <= 0:
+        return False
+    if start_time is not None and st.st_mtime < (start_time - 2):
+        return False
+    return True
+
+
 def _resolve_marker(
     marker: str,
     save_dir: Path,
@@ -64,38 +110,33 @@ def _resolve_marker(
     marker_path = Path(marker)
     marker_stem = marker_path.stem
 
-    # 1. marker itself exists+is_file
-    if marker_path.exists() and marker_path.is_file():
+    # 1. marker itself exists+is_file (and looks like a real media output)
+    if _is_countable_media(marker_path):
         return str(marker_path)
 
-    # 2. merger candidates: prefer same-stem as marker, else if exactly one candidate
+    # 2. merger candidates: prefer same-stem as marker, else if exactly one candidate.
+    #    Apply the same media/temp/component/mtime filters as the fallback scan.
     valid_candidates: list[Path] = []
     for cand in merger_candidates:
         p = Path(cand)
-        if p.exists() and p.is_file() and not _is_tempish(p) and not _is_component(p):
+        if _is_countable_media(p, start_time=start_time):
             valid_candidates.append(p)
     same_stem = [p for p in valid_candidates if p.stem == marker_stem]
-    if same_stem:
-        # pick newest among same-stem
-        pick = max(same_stem, key=lambda p: p.stat().st_mtime)
+    pick = _safe_max(same_stem)
+    if pick is not None:
         return str(pick)
     if len(valid_candidates) == 1:
         return str(valid_candidates[0])
 
-    # 3. glob save_dir / f"{marker_stem}.*" excluding .part/.ytdl/.temp and components
+    # 3. glob save_dir / f"{marker_stem}.*" excluding .part/.ytdl/.temp and components.
+    #    Apply the same media/mtime filters as step 4 to avoid stale/sidecar files.
     globbed: list[Path] = []
     if marker_stem:
         for p in save_dir.glob(f"{marker_stem}.*"):
-            if not p.is_file() or _is_tempish(p) or _is_component(p):
-                continue
-            try:
-                if p.stat().st_size <= 0:
-                    continue
-            except Exception:
-                continue
-            globbed.append(p)
-    if globbed:
-        pick = max(globbed, key=lambda p: p.stat().st_mtime)
+            if _is_countable_media(p, start_time=start_time):
+                globbed.append(p)
+    pick = _safe_max(globbed)
+    if pick is not None:
         return str(pick)
 
     # 4. scan save_dir iterdir: media ext, size>0, recent, not component, not counted
@@ -105,27 +146,15 @@ def _resolve_marker(
     except Exception:
         entries = []
     for p in entries:
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in MEDIA_EXTS:
-            continue
-        if _is_tempish(p) or _is_component(p):
-            continue
-        try:
-            st = p.stat()
-        except Exception:
-            continue
-        if st.st_size <= 0:
-            continue
-        if st.st_mtime < (start_time - 2):
+        if not _is_countable_media(p, start_time=start_time):
             continue
         sp = str(p)
         if sp in counted:
             continue
         recents.append(p)
     same_stem_recent = [p for p in recents if p.stem == marker_stem]
-    if same_stem_recent:
-        pick = max(same_stem_recent, key=lambda p: p.stat().st_mtime)
+    pick = _safe_max(same_stem_recent)
+    if pick is not None:
         return str(pick)
     if len(recents) == 1:
         return str(recents[0])
@@ -211,7 +240,7 @@ def build_command(req: DownloadRequest) -> list[str]:
         "--no-color",
         "--progress",
         "-o",
-        str(req.save_dir / "%(title).150s (%(height)sp).%(ext)s"),
+        str(req.save_dir / "%(title).150s [%(id)s] (%(height)sp).%(ext)s"),
         "--print",
         f"after_move:{_FILE_MARKER}%(filepath)s",
     ]
@@ -231,14 +260,18 @@ def build_command(req: DownloadRequest) -> list[str]:
     if has_playlist_range:
         start = req.playlist_start if req.playlist_start is not None else 1
         end = req.playlist_end if req.playlist_end is not None else ""
-        cmd += ["--playlist-items", f"{start}-{end}", "--ignore-errors"]
+        cmd += ["--playlist-items", f"{start}-{end}"]
 
     if req.embed_thumbnail:
         cmd += ["--write-thumbnail", "--embed-thumbnail"]
     if req.embed_subtitles:
-        cmd += ["--write-subs", "--embed-subs", "--sub-langs", "en.*,.*"]
+        cmd += ["--write-subs", "--embed-subs", "--sub-langs", "en.*"]
     if req.no_playlist:
         cmd += ["--no-playlist"]
+    else:
+        # Full/partial playlist downloads should not abort on one unavailable entry.
+        # Partial failures are still surfaced via per-item errors/return code accounting.
+        cmd += ["--ignore-errors"]
 
     if req.overwrite:
         cmd += ["--force-overwrites"]
@@ -338,22 +371,97 @@ class DownloaderEngine:
         ev.set()
         return True
 
+    def _popen_kwargs(self) -> dict:
+        kwargs = dict(subprocess_no_window())
+        if sys.platform.startswith("win"):
+            # Combine our no-window flag with process-group creation so we can
+            # target the whole tree (yt-dlp + ffmpeg children) on cancel/pause.
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0x08000000
+            new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) or 0x00000200
+            existing = int(kwargs.get("creationflags", 0) or 0)
+            kwargs["creationflags"] = existing | create_no_window | new_group
+        else:
+            # New session/process group on POSIX so grandchildren don't survive.
+            kwargs["start_new_session"] = True
+        return kwargs
+
     def _terminate(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+
+        # Try graceful termination of the whole process group/tree first.
         try:
-            proc.terminate()
+            if sys.platform.startswith("win"):
+                pid = str(proc.pid)
+                subprocess.run(
+                    ["taskkill", "/PID", pid, "/T"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    **subprocess_no_window(),
+                )
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    # Fall back to direct terminate if group signaling fails.
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
         except Exception:
-            pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
         try:
             proc.wait(timeout=3)
+            return
+        except Exception:
+            pass
+
+        # Escalate to hard kill.
+        try:
+            if sys.platform.startswith("win"):
+                pid = str(proc.pid)
+                subprocess.run(
+                    ["taskkill", "/PID", pid, "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    **subprocess_no_window(),
+                )
+            else:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        # Do not silently continue while the process may still be alive.
+        try:
+            proc.wait(timeout=5)
         except Exception:
             try:
                 proc.kill()
             except Exception:
                 pass
             try:
-                proc.wait(timeout=3)
-            except Exception:
-                pass
+                proc.wait(timeout=5)
+            except Exception as e:
+                self._emit(Event(type="log", message=f"Warning: downloader process did not exit cleanly: {e}"))
 
     def download(self, req: DownloadRequest, cancel_event: threading.Event, pause_event: threading.Event | None = None) -> DownloadResult:
         """Run a download. Blocking; call from a worker thread.
@@ -388,10 +496,15 @@ class DownloaderEngine:
             # dedup consecutive identical errors
             if not errors or errors[-1] != msg:
                 errors.append(msg)
+                failed += 1
             last_error = msg
-            failed += 1
+
+        def sync_succeeded() -> None:
+            nonlocal succeeded
+            succeeded = len(files)
 
         def make_result(rc: int | None) -> DownloadResult:
+            sync_succeeded()
             return DownloadResult(succeeded=succeeded, failed=failed, files=files, errors=errors, returncode=rc)
 
         if cancel_event.is_set():
@@ -421,7 +534,6 @@ class DownloaderEngine:
             from queue import Empty, Queue
             from app_paths import child_env
 
-            nonlocal_succeeded = [succeeded]
             cancelled = False
             final_returncode = None
 
@@ -452,14 +564,23 @@ class DownloaderEngine:
 
                 if parsed.type == "file_finished":
                     path_str = parsed.filepath
+                    # Each item gets its own marker; don't let a previous item's
+                    # merger candidate be attributed to this one.
+                    merger_candidates.clear()
                     p = Path(path_str)
                     if path_str and p.exists() and p.is_file():
                         resolved = str(p)
                         if resolved not in counted:
                             counted.add(resolved)
-                            nonlocal_succeeded[0] += 1
                             files.append(resolved)
+                            sync_succeeded()
                             self._emit(Event(type="file_finished", filepath=resolved, filename=p.name, message=clean))
+                        else:
+                            # Same file reported again (duplicate marker). Don't double-count,
+                            # but surface it so callers don't silently miss an item.
+                            msg = f"Reported file could not be uniquely attributed (already counted): {path_str}"
+                            add_error(msg)
+                            self._emit(Event(type="error", message=msg))
                     else:
                         unresolved_markers.append(path_str)
                     return
@@ -529,7 +650,7 @@ class DownloaderEngine:
                         encoding="utf-8",
                         errors="replace",
                         env=child_env(),
-                        **subprocess_no_window(),
+                        **self._popen_kwargs(),
                     )
                 except Exception as e:
                     msg = f"Failed to start downloader: {e}"
@@ -598,21 +719,26 @@ class DownloaderEngine:
                     pass
 
                 if cancelled:
-                    try:
-                        proc.wait(timeout=3)
-                    except Exception:
-                        pass
+                    # Ensure the whole process tree is dead before returning so no
+                    # orphaned ffmpeg/yt-dlp continues writing the same output.
+                    self._terminate(proc)
+                    rc = proc.poll()
                     add_error("Cancelled")
-                    res = make_result(proc.poll())
+                    res = make_result(rc)
                     self._emit(Event(type="finished", message="Cancelled"))
                     cleanup_active()
                     return res
 
                 if intentional_pause:
-                    try:
-                        proc.wait(timeout=3)
-                    except Exception:
-                        pass
+                    # Stop the current process tree before starting a new one on resume.
+                    self._terminate(proc)
+                    if proc.poll() is None:
+                        add_error("Failed to pause cleanly: downloader process is still running")
+                        res = make_result(proc.poll())
+                        self._emit(Event(type="error", message="Failed to pause cleanly: downloader process is still running"))
+                        self._emit(Event(type="finished", message="Failed to pause cleanly: downloader process is still running"))
+                        cleanup_active()
+                        return res
                     self._emit(Event(type="log", message="Paused. The download will resume when you press Resume."))
                     state = wait_paused_or_cancelled()
                     if state == "cancelled":
@@ -642,24 +768,29 @@ class DownloaderEngine:
                 self._active_pause_event = None
                 self._active_cancel_event = None
 
-        # sync back succeeded counter
-        succeeded = nonlocal_succeeded[0]
-
         # Resolve markers that pointed at pre-merge component files (or were missing for other reasons).
+        # merger_candidates were cleared per item; only the last item's candidates remain, which is
+        # appropriate because only the last unresolved marker can belong to it. Earlier unresolved
+        # markers fall back to the filtered save_dir scan.
         for marker in unresolved_markers:
             resolved = _resolve_marker(marker, req.save_dir, merger_candidates, counted, start_time)
             if resolved and resolved not in counted:
                 counted.add(resolved)
-                succeeded += 1
                 files.append(resolved)
+                sync_succeeded()
                 p = Path(resolved)
                 self._emit(Event(type="file_finished", filepath=resolved, filename=p.name, message=f"Resolved: {marker} -> {resolved}"))
             elif resolved and resolved in counted:
-                # duplicate of an already-counted file; ignore
-                pass
+                # A marker resolved to a file we already attributed to another item.
+                # Do not count it twice, but do not silently claim success either.
+                msg = f"Reported file could not be uniquely attributed (already counted): {marker}"
+                add_error(msg)
+                self._emit(Event(type="error", message=msg))
             else:
                 add_error(f"Reported file missing: {marker}")
                 self._emit(Event(type="error", message=f"Reported file missing: {marker}"))
+
+        sync_succeeded()
 
         returncode = final_returncode
         # Final accounting by return code (only if we didn't already fail it)

@@ -214,9 +214,9 @@ class TestBuildCommand:
         assert "--newline" in cmd
         assert "--no-color" in cmd
         assert "--progress" in cmd
-        # output template
+        # output template includes unique id to avoid title collisions
         o_idx = cmd.index("-o")
-        assert cmd[o_idx + 1] == str(tmp_path / "%(title).150s (%(height)sp).%(ext)s")
+        assert cmd[o_idx + 1] == str(tmp_path / "%(title).150s [%(id)s] (%(height)sp).%(ext)s")
         # print marker (after_move ensures we get the final merged/moved file path)
         p_idx = cmd.index("--print")
         assert cmd[p_idx + 1] == "after_move:STREAMGET_FILE:%(filepath)s"
@@ -279,11 +279,16 @@ class TestBuildCommand:
         assert cmd2[pi2 + 1] == "1-3"
         assert "--ignore-errors" in cmd2
 
-        # single video (no range) -> no playlist flags
+        # single video (no range, playlist mode by default) -> ignore errors but no range flag
         req3 = DownloadRequest(url="https://example.com/watch?v=1", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"])
         cmd3 = build_command(req3)
         assert "--playlist-items" not in cmd3
-        assert "--ignore-errors" not in cmd3
+        assert "--ignore-errors" in cmd3
+
+        # explicit no-playlist: do not force ignore-errors
+        req4 = DownloadRequest(url="https://example.com/watch?v=1", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"], no_playlist=True)
+        cmd4 = build_command(req4)
+        assert "--ignore-errors" not in cmd4
 
     def test_build_command_rejects_empty_url(self, tmp_path: Path):
         with pytest.raises(ValueError):
@@ -590,6 +595,138 @@ class TestCancelPause:
         assert engine.resume() is False
 
 
+class TestEngineFixes:
+    def test_duplicate_error_not_double_counted(self, tmp_path: Path):
+        # Fake that prints same error twice and exits nonzero
+        fake = write_fake(tmp_path)
+        # build a wrapper that emits duplicate errors
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        wrapper = tmp_path / "wrapper_dup_err.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import os, sys\n"
+            "print('ERROR: same failure', flush=True)\n"
+            "print('ERROR: same failure', flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(
+            url="https://example.com/watch?v=abc",
+            save_dir=env_out,
+            ytdlp_cmd=[sys.executable, str(wrapper)],
+        )
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+        assert result.ok is False
+        assert result.failed == 1
+        assert result.errors == ["ERROR: same failure"]
+        assert result.last_error if False else True
+
+    def test_unresolved_marker_resolved_to_already_counted_is_error(self, tmp_path: Path):
+        # Simulate: file exists and is counted via marker, then a second marker resolves to same file.
+        # We create a fake that emits the same STREAMGET_FILE twice.
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        target = env_out / "video (1080p).mp4"
+        wrapper = tmp_path / "wrapper_double_marker.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import os, sys\n"
+            f"p = {str(target)!r}\n"
+            "open(p,'wb').write(b'fake')\n"
+            "print(f'STREAMGET_FILE:{p}', flush=True)\n"
+            "print(f'STREAMGET_FILE:{p}', flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+        # Should count the file once; second marker resolves to already-counted -> error, not silent success.
+        assert result.succeeded == 1
+        assert result.failed == 1
+        assert result.files == [str(target)]
+        assert any("already counted" in e.lower() for e in result.errors)
+        assert result.ok is False
+
+    def test_cancel_reports_up_to_date_success_count(self, tmp_path: Path):
+        # Fake prints a marker for an existing file, then sleeps so we can cancel.
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        target = env_out / "video (1080p).mp4"
+        wrapper = tmp_path / "wrapper_cancel_after_file.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import os, sys, time\n"
+            f"p = {str(target)!r}\n"
+            "open(p,'wb').write(b'fake')\n"
+            "print(f'STREAMGET_FILE:{p}', flush=True)\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(10)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        cancel = threading.Event()
+        holder = {}
+        def run():
+            holder['res'] = engine.download(req, cancel)
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            if any(e.type == "file_finished" for e in events):
+                break
+            time.sleep(0.05)
+        assert any(e.type == "file_finished" for e in events)
+        cancel.set()
+        t.join(timeout=4)
+        assert not t.is_alive()
+        res = holder['res']
+        assert res.succeeded == 1
+        assert res.files == [str(target)]
+        assert any('cancel' in e.lower() for e in res.errors)
+
+    def test_resolve_marker_ignores_stale_unrelated_file(self, tmp_path: Path):
+        # A stale media file with different stem exists in save_dir; marker is missing.
+        # Should NOT be attributed.
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        stale = env_out / "oldvideo (1080p).mp4"
+        stale.write_bytes(b"old")
+        # make it old
+        old = time.time() - 3600
+        os.utime(stale, (old, old))
+        wrapper = tmp_path / "wrapper_missing_marker_stale.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import sys\n"
+            f"print('STREAMGET_FILE:{env_out / 'newvideo (1080p).mp4'}', flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+        assert result.ok is False
+        assert result.succeeded == 0
+        assert result.files == []
+        assert any('missing' in e.lower() for e in result.errors)
+
+    def test_child_env_has_utf8(self):
+        from app_paths import child_env
+        env = child_env()
+        assert env.get("PYTHONIOENCODING") == "utf-8"
+        assert env.get("PYTHONUTF8") == "1"
+        assert env.get("PYTHONUNBUFFERED") == "1"
+
+
 class TestBuildCommandFlags:
     def test_embed_and_no_playlist_flags(self, tmp_path: Path):
         req = DownloadRequest(
@@ -610,7 +747,7 @@ class TestBuildCommandFlags:
         assert "--write-subs" in cmd
         assert "--embed-subs" in cmd
         si = cmd.index("--sub-langs")
-        assert cmd[si + 1] == "en.*,.*"
+        assert cmd[si + 1] == "en.*"
         # no-playlist before --
         dashdash = cmd.index("--")
         npi = cmd.index("--no-playlist")

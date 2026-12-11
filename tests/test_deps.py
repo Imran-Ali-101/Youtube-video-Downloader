@@ -36,11 +36,15 @@ from deps import (
     _extract_binaries,
     _extract_sdist,
     _extract_wheel,
+    _host_platform_tag,
+    _manylinux_arch,
     _pypi_wheel_url,
     _run_version,
     _select_wheel,
     check_dependencies,
     check_webview2,
+    ffmpeg_linux_arch,
+    ffmpeg_url,
     find_ffmpeg,
     install_ffmpeg,
     install_missing,
@@ -325,6 +329,54 @@ def test_url_constants() -> None:
     assert FFMPEG_URLS["Linux"].startswith("https://")
 
 
+def test_ffmpeg_linux_url_arch_mapping() -> None:
+    base = "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{}-static.tar.xz"
+
+    assert ffmpeg_linux_arch("x86_64") == "amd64"
+    assert ffmpeg_linux_arch("amd64") == "amd64"
+    assert ffmpeg_linux_arch("aarch64") == "arm64"
+    assert ffmpeg_linux_arch("arm64") == "arm64"
+    assert ffmpeg_linux_arch("armv7l") == "armhf"
+    assert ffmpeg_linux_arch("armv6l") == "armhf"
+    assert ffmpeg_linux_arch("armhf") == "armhf"
+    # Unknown architectures fall back to amd64.
+    assert ffmpeg_linux_arch("mips64") == "amd64"
+    assert ffmpeg_linux_arch(None) == ffmpeg_linux_arch(platform.machine())
+
+    assert ffmpeg_url("Linux", "x86_64") == base.format("amd64")
+    assert ffmpeg_url("Linux", "aarch64") == base.format("arm64")
+    assert ffmpeg_url("Linux", "armv7l") == base.format("armhf")
+    assert ffmpeg_url("Linux", "riscv64") == base.format("amd64")
+
+    # platform.machine() is used when no machine is passed.
+    with patch("deps.platform.machine", return_value="aarch64"):
+        assert ffmpeg_url("Linux") == base.format("arm64")
+
+    # Windows URL is unchanged.
+    assert ffmpeg_url("Windows") == FFMPEG_URLS["Windows"]
+    assert ffmpeg_url("Plan9") is None
+
+
+def test_install_ffmpeg_uses_arch_specific_url(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    seen: dict[str, str] = {}
+
+    def fake_download(url, dest_tmp, on_progress=None, cancel=None) -> None:
+        seen["url"] = url
+        dest_tmp.write_bytes(b"fake archive")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.platform.machine", return_value="aarch64"):
+                with patch("deps._download", side_effect=fake_download):
+                    with patch("deps._extract_binaries", return_value=None):
+                        with patch("deps._run_version", return_value="ffmpeg version 7.0"):
+                            install_ffmpeg()
+
+    assert seen["url"].endswith("ffmpeg-release-arm64-static.tar.xz")
+
+
 def test_install_ytdlp_unsupported_platform_raises(tmp_path: Path) -> None:
     app_dir = tmp_path / "app"
     (app_dir / "bin").mkdir(parents=True)
@@ -456,9 +508,65 @@ def test_select_wheel() -> None:
     names9 = ["pkg-1.0-cp37-abi3-win_amd64.whl"]
     assert _select_wheel(names9, python_tag="311", platform_tag="win_amd64") == "pkg-1.0-cp37-abi3-win_amd64.whl"
 
-    # manylinux_2_28_x86_64 accepted when host asks manylinux_2_17_x86_64
+    # manylinux_2_28_x86_64 is NOT accepted when the host is manylinux_2_17_x86_64
+    # (the wheel requires glibc 2.28, the host only guarantees 2.17).
     names10 = ["pkg-1.0-cp311-cp311-manylinux_2_28_x86_64.whl"]
-    assert _select_wheel(names10, python_tag="311", platform_tag="manylinux_2_17_x86_64") == "pkg-1.0-cp311-cp311-manylinux_2_28_x86_64.whl"
+    assert _select_wheel(names10, python_tag="311", platform_tag="manylinux_2_17_x86_64") is None
+
+    # ...so the compatible 2_17 wheel is chosen when both are offered.
+    names11 = [
+        "pkg-1.0-cp311-cp311-manylinux_2_28_x86_64.whl",
+        "pkg-1.0-cp311-cp311-manylinux_2_17_x86_64.whl",
+    ]
+    assert (
+        _select_wheel(names11, python_tag="311", platform_tag="manylinux_2_17_x86_64")
+        == "pkg-1.0-cp311-cp311-manylinux_2_17_x86_64.whl"
+    )
+
+    # An older glibc requirement is fine on a newer host.
+    names12 = ["pkg-1.0-cp311-cp311-manylinux_2_17_x86_64.whl"]
+    assert (
+        _select_wheel(names12, python_tag="311", platform_tag="manylinux_2_28_x86_64")
+        == "pkg-1.0-cp311-cp311-manylinux_2_17_x86_64.whl"
+    )
+
+
+def test_manylinux_arch_mapping() -> None:
+    assert _manylinux_arch("x86_64") == "x86_64"
+    assert _manylinux_arch("amd64") == "x86_64"
+    assert _manylinux_arch("aarch64") == "aarch64"
+    assert _manylinux_arch("arm64") == "aarch64"
+    assert _manylinux_arch("armv7l") == "armv7l"
+    # Unknown architectures fall back to x86_64.
+    assert _manylinux_arch("mips64") == "x86_64"
+
+    assert _host_platform_tag(windows=True) == "win_amd64"
+    with patch("deps.platform.machine", return_value="aarch64"):
+        with patch("deps.sys.platform", "linux"):
+            assert _host_platform_tag() == "manylinux_2_17_aarch64"
+    with patch("deps.platform.machine", return_value="armv7l"):
+        with patch("deps.sys.platform", "linux"):
+            assert _host_platform_tag() == "manylinux_2_17_armv7l"
+
+
+def test_select_wheel_arch_matching() -> None:
+    aarch64 = ["pkg-1.0-cp311-cp311-manylinux_2_17_aarch64.whl"]
+    assert _select_wheel(aarch64, python_tag="311", platform_tag="manylinux_2_17_aarch64") == aarch64[0]
+
+    # x86_64 wheels must not be selected on an aarch64 host.
+    x86 = ["pkg-1.0-cp311-cp311-manylinux_2_17_x86_64.whl"]
+    assert _select_wheel(x86, python_tag="311", platform_tag="manylinux_2_17_aarch64") is None
+
+    armv7 = ["pkg-1.0-cp311-cp311-manylinux_2_17_armv7l.whl"]
+    assert _select_wheel(armv7, python_tag="311", platform_tag="manylinux_2_17_armv7l") == armv7[0]
+
+    # Exact tag and "any" still work for non-manylinux platforms.
+    assert _select_wheel(["pkg-1.0-cp311-cp311-win_amd64.whl"], python_tag="311", platform_tag="win_amd64") == "pkg-1.0-cp311-cp311-win_amd64.whl"
+    assert _select_wheel(["pkg-1.0-py3-none-any.whl"], python_tag="311", platform_tag="manylinux_2_17_aarch64") == "pkg-1.0-py3-none-any.whl"
+
+    # Legacy manylinux2014 (glibc 2.17) remains accepted on a 2_17 host.
+    legacy = ["pkg-1.0-cp311-cp311-manylinux2014_aarch64.whl"]
+    assert _select_wheel(legacy, python_tag="311", platform_tag="manylinux_2_17_aarch64") == legacy[0]
 
 
 def test_extract_wheel_safety(tmp_path: Path) -> None:
@@ -623,9 +731,134 @@ def test_install_webview_stack_sdist_fallback_and_skip_markers(tmp_path: Path) -
         assert result2 == app_dir / "libs"
 
 
+def test_install_webview_stack_verification_failure_writes_no_markers(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    libs = app_dir / "libs"
+    libs.mkdir(parents=True)
+    resolved: list[str] = []
+
+    def make_fake_wheel(path: Path) -> None:
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr("webview/__init__.py", "__version__='0.0.test'\n")
+
+    def fake_download(url: str, dest_tmp: Path, on_progress=None, cancel=None) -> None:
+        make_fake_wheel(dest_tmp)
+
+    def fake_pypi_wheel_url(package: str, *, python_tag: str, platform_tag: str) -> str:
+        resolved.append(package)
+        return f"https://example.invalid/{package}-0.0.0-py3-none-any.whl"
+
+    try:
+        with patch("app_paths.app_data_dir", return_value=app_dir):
+            # Verification (import webview) fails: no marker may be written.
+            with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+                with patch("deps._download", side_effect=fake_download):
+                    with patch("deps._import_webview", side_effect=RuntimeError("boom")):
+                        with pytest.raises(RuntimeError, match="could not be imported"):
+                            install_webview_stack()
+
+            assert not list(libs.glob(".installed-*"))
+
+            # A retry must download again (no stale marker), then write markers
+            # only after verification succeeds.
+            with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+                with patch("deps._download", side_effect=fake_download):
+                    with patch("deps._import_webview", return_value=object()):
+                        install_webview_stack()
+
+            assert (libs / ".installed-pywebview").exists()
+            # Four packages, downloaded once in the failing call and once in the retry.
+            assert resolved == [
+                "pywebview",
+                "bottle",
+                "proxy_tools",
+                "typing_extensions",
+                "pywebview",
+                "bottle",
+                "proxy_tools",
+                "typing_extensions",
+            ]
+    finally:
+        try:
+            sys.path.remove(str(libs))
+        except ValueError:
+            pass
+
+
 def test_check_webview2_non_windows() -> None:
     with patch("deps.sys.platform", "linux"):
         assert check_webview2() is None
+
+
+def test_check_webview2_detects_per_user_localappdata_install(tmp_path: Path) -> None:
+    local = tmp_path / "Local"
+    version_dir = local / "Microsoft" / "EdgeWebView" / "Application" / "120.0.0.0"
+    version_dir.mkdir(parents=True)
+    (version_dir / "msedgewebview2.exe").write_bytes(b"fake")
+
+    env = {
+        "LOCALAPPDATA": str(local),
+        "ProgramFiles": str(tmp_path / "pf"),
+        "ProgramFiles(x86)": str(tmp_path / "pf86"),
+    }
+    with patch("deps.sys.platform", "win32"):
+        with patch.dict(os.environ, env, clear=False):
+            # winreg is unavailable on non-Windows test hosts; force the registry
+            # branch to be skipped so only the directory candidates are exercised.
+            with patch.dict(sys.modules, {"winreg": None}):
+                assert check_webview2() is True
+
+        # Empty LOCALAPPDATA tree -> not found.
+        empty = tmp_path / "empty-local"
+        empty.mkdir()
+        env_empty = dict(env, LOCALAPPDATA=str(empty))
+        with patch.dict(os.environ, env_empty, clear=False):
+            with patch.dict(sys.modules, {"winreg": None}):
+                assert check_webview2() is False
+
+
+def test_check_webview2_checks_hkcu_registry(tmp_path: Path) -> None:
+    class FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    opened: list[tuple[int, str]] = []
+
+    class FakeWinreg:
+        HKEY_LOCAL_MACHINE = 1
+        HKEY_CURRENT_USER = 2
+
+        def OpenKey(self, root, path):
+            opened.append((root, path))
+            if root == self.HKEY_CURRENT_USER and "EdgeUpdate" in path:
+                return FakeKey()
+            raise FileNotFoundError(path)
+
+        def QueryValueEx(self, key, name):
+            return ("120.0.0.0", 1)
+
+    local = tmp_path / "empty-local"
+    local.mkdir()
+    env = {
+        "LOCALAPPDATA": str(local),
+        "ProgramFiles": str(tmp_path / "pf"),
+        "ProgramFiles(x86)": str(tmp_path / "pf86"),
+    }
+    with patch("deps.sys.platform", "win32"):
+        with patch.dict(os.environ, env, clear=False):
+            with patch.dict(sys.modules, {"winreg": FakeWinreg()}):
+                assert check_webview2() is True
+
+    hkcu_checks = [
+        (root, path)
+        for root, path in opened
+        if root == FakeWinreg.HKEY_CURRENT_USER and "EdgeUpdate" in path
+    ]
+    assert hkcu_checks
 def test_install_webview_stack_package_sets_linux_and_windows(tmp_path: Path) -> None:
     app_dir = tmp_path / "app"
     (app_dir / "bin").mkdir(parents=True)

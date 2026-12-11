@@ -17,6 +17,15 @@ function shorten(text, limit) {
   return s.slice(0, Math.max(0, limit - 3)).trimEnd() + "...";
 }
 
+/* Backend / yt-dlp fields can arrive as placeholder text ("NA", "None", …)
+   or null — treat those as missing instead of rendering them literally. */
+function displayValue(v) {
+  if (v == null) return "";
+  const s = String(v).trim();
+  if (!s || /^(na|n\/a|none|null)$/i.test(s)) return "";
+  return s;
+}
+
 const ICON = {
   image:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.6"/><path d="M21 16l-5-5-9 8"/></svg>',
@@ -32,6 +41,7 @@ let pollBusy = false;
 let logsOpen = false;
 let logsOffset = 0;
 let logsTimer = null;
+let downloadSigCache = null;
 let toastTimer = null;
 let clearArmed = false;
 let clearTimer = null;
@@ -157,6 +167,19 @@ function normalizeTheme(t) {
 }
 
 let queryTheme = null;
+/* Last applied theme SETTING: "light" | "dark" | "system". Only the theme
+   buttons persist a choice — boot/startReal/startDemo never write localStorage. */
+let themeSetting = null;
+
+function effectiveTheme(setting) {
+  if (setting === "light" || setting === "dark") return setting;
+  /* "system" (or unknown/absent): follow the OS preference instead of
+     always coercing to dark. */
+  try {
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) return "light";
+  } catch (e) { /* ignore */ }
+  return "dark";
+}
 
 function applyThemeVisual(t) {
   const n = normalizeTheme(t);
@@ -166,12 +189,33 @@ function applyThemeVisual(t) {
   return n;
 }
 
+/* Apply a theme SETTING ("light"/"dark"/"system") without persisting it. */
+function applyThemeSetting(setting) {
+  themeSetting = setting === "light" || setting === "dark" || setting === "system" ? setting : "system";
+  return applyThemeVisual(effectiveTheme(themeSetting));
+}
+
+/* Persist an explicit user choice — called only by the theme buttons. */
 function applyTheme(t) {
   const n = applyThemeVisual(t);
+  themeSetting = n;
   try {
     localStorage.setItem("streamget-theme", n);
   } catch (e) { /* private mode */ }
   return n;
+}
+
+/* While the active setting is "system", follow OS light/dark changes. */
+function watchSystemTheme() {
+  try {
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    const onChange = () => {
+      if (themeSetting === "system") applyThemeVisual(effectiveTheme("system"));
+    };
+    if (mq.addEventListener) mq.addEventListener("change", onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+  } catch (e) { /* ignore */ }
 }
 
 function themeFromQuery() {
@@ -201,6 +245,8 @@ function showPage(name) {
   document.querySelectorAll(".nav-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.page === name);
   });
+  const scroller = document.querySelector(".content");
+  if (scroller) scroller.scrollTop = 0;
   if (snapshot) renderDynamic(snapshot, true);
 }
 
@@ -208,7 +254,9 @@ function showPage(name) {
 
 function qualityLabel(q) {
   if (!q) return "—";
-  return q === "best" ? "Best" : String(q).replace(/p$/, "") + "p";
+  const v = displayValue(q);
+  if (!v) return "—";
+  return v === "best" ? "Best" : v.replace(/p$/, "") + "p";
 }
 
 function fmtSizeMiB(bytes) {
@@ -217,7 +265,7 @@ function fmtSizeMiB(bytes) {
 }
 
 function fmtDate(iso) {
-  const raw = String(iso || "");
+  const raw = displayValue(iso);
   if (!raw) return "";
   const dt = new Date(raw);
   if (isNaN(dt.getTime())) return raw.slice(0, 16).replace("T", " ");
@@ -234,7 +282,7 @@ function parentOf(path) {
 
 function shortVersion(kind, dep) {
   if (!dep || !dep.found) return "—";
-  const raw = String(dep.version || dep.detail || "").trim();
+  const raw = displayValue(dep.version) || displayValue(dep.detail);
   if (!raw) return "—";
   if (kind === "ffmpeg") {
     const m = raw.match(/version\s+([^\s]+)/i);
@@ -271,7 +319,7 @@ function thumbHTML(path, cls) {
     return `<div class="${cls} thumb-ph" aria-hidden="true">${ICON.image}<span>No preview</span></div>`;
   }
   const uri = thumbCache.get(path);
-  if (uri) return `<img class="${cls}" src="${uri}" alt="">`;
+  if (uri) return `<img class="${cls}" src="${esc(uri)}" alt="">`;
   loadThumb(path);
   return `<div class="${cls} thumb-ph" data-thumb="${esc(path)}" aria-hidden="true">${ICON.image}<span>No preview</span></div>`;
 }
@@ -290,15 +338,18 @@ function isPlaylistEntry(entry) {
   return Boolean(entry.is_playlist || /[?&]list=/.test(String(entry.url || "")));
 }
 
-function itemRowHTML(it) {
-  const title = it.title || shorten(it.url, 90);
-  const pct = it.percent == null ? 0 : Math.max(0, Math.min(100, Number(it.percent) || 0));
-  const isActive = it.status === "downloading" || it.status === "paused";
-  const statusClass =
-    it.status === "done" ? "ok" :
+function rowStatusClass(it) {
+  return it.status === "done" ? "ok" :
     it.status === "failed" || it.status === "cancelled" ? "err" :
     it.status === "completed_with_errors" ? "warn" : "";
-  const meta = `${it.date_label || ""} · ${qualityLabel(it.quality)} · ${String(it.container || "").toUpperCase()}${it.is_playlist ? " · Playlist" : ""}`;
+}
+
+function itemRowHTML(it) {
+  const title = displayValue(it.title) || shorten(it.url, 90);
+  const pct = it.percent == null ? 0 : Math.max(0, Math.min(100, Number(it.percent) || 0));
+  const isActive = it.status === "downloading" || it.status === "paused";
+  const statusClass = rowStatusClass(it);
+  const meta = `${displayValue(it.date_label)} · ${qualityLabel(it.quality)} · ${displayValue(it.container).toUpperCase()}${it.is_playlist ? " · Playlist" : ""}`;
   let actions = "";
   if (it.status === "paused") {
     actions += smallBtn("resume", it.id, "Resume", false);
@@ -313,10 +364,11 @@ function itemRowHTML(it) {
   actions += smallBtn("open-file", it.id, "Open file", !hasFile);
   actions += smallBtn("open-folder", it.id, "Open folder", false, ` data-folder="${esc(it.save_dir || "")}"`);
   actions += smallBtn("remove", it.id, "Remove", isActive, null, "btn-wide");
-  const remainingLine = it.remaining && isActive
-    ? `<div class="row-meta">${esc(shorten(it.remaining, 70))}</div>` : "";
+  const remaining = displayValue(it.remaining);
+  const remainingLine = remaining && isActive
+    ? `<div class="row-meta row-remaining">${esc(shorten(remaining, 70))}</div>` : "";
   return `
-  <div class="row">
+  <div class="row" data-row-id="${esc(it.id)}">
     ${thumbHTML(it.thumb_path || "", "row-thumb")}
     <div class="row-main">
       <div class="row-title" title="${esc(title)}">${esc(title)}</div>
@@ -330,7 +382,7 @@ function itemRowHTML(it) {
 }
 
 function historyRowHTML(entry) {
-  const title = entry.title || shorten(entry.filepath || entry.url || "", 90) || "(unknown)";
+  const title = displayValue(entry.title) || shorten(entry.filepath || entry.url || "", 90) || "(unknown)";
   const dateText = fmtDate(entry.downloaded_at);
   const meta = `${dateText} · ${qualityLabel(entry.quality)} · ${entry.status || ""} · ${fmtSizeMiB(entry.size_bytes)}`;
   const filepath = String(entry.filepath || "");
@@ -442,13 +494,71 @@ function renderToolVersions(snap) {
   tools.textContent = anyFound ? `yt-dlp ${yv} | ffmpeg ${fv}` : "tools not installed";
 }
 
+/* Structural-only signature: percent/speed/eta/remaining change every poll,
+   so those must NOT trigger a rebuild (it would destroy focus and race
+   clicks). Rebuild only when the set of rows or their identity changes. */
+function downloadSig(items) {
+  return JSON.stringify(items.map((i) => [
+    i.id, i.status, i.title || "", !!i.is_playlist, i.quality || "",
+    i.container || "", (i.files || []).length, i.save_dir || "",
+  ]));
+}
+
 function renderDownloads(snap) {
   const items = (snap.items || []).filter((i) =>
     ["downloading", "paused", "queued", "failed", "cancelled"].includes(i.status));
   const activeCount = (snap.items || []).filter((i) => i.status === "downloading" || i.status === "paused").length;
   $("activeCount").textContent = `(${activeCount} Active)`;
-  if (!sigChanged("downloads", items)) return;
-  $("downloadList").innerHTML = items.length ? items.map(itemRowHTML).join("") : emptyHTML("No downloads in progress. Paste a link above and fetch its info to start.");
+  const sig = downloadSig(items);
+  if (sig !== downloadSigCache) {
+    downloadSigCache = sig;
+    $("downloadList").innerHTML = items.length ? items.map(itemRowHTML).join("") : emptyHTML("No downloads in progress. Paste a link above and fetch its info to start.");
+    return;
+  }
+  /* Structure unchanged: patch the volatile bits in place. */
+  if (!items.length) return;
+  const list = $("downloadList");
+  const rows = {};
+  Array.prototype.forEach.call(list.children || [], (el) => {
+    if (el && el.dataset && el.dataset.rowId != null) rows[el.dataset.rowId] = el;
+  });
+  items.forEach((it) => {
+    const row = rows[String(it.id)];
+    if (row) patchItemRow(row, it);
+  });
+}
+
+/* Update a live row's progress text/width without touching its structure. */
+function patchItemRow(row, it) {
+  const statusEl = row.querySelector(".row-status");
+  if (statusEl) {
+    const pill = row.querySelector(".pill");
+    const text = it.status_text || "";
+    if (pill) {
+      if (pill.textContent !== text) pill.textContent = text;
+      const want = "pill" + (rowStatusClass(it) ? " " + rowStatusClass(it) : "");
+      if (pill.className !== want) pill.className = want;
+    } else if (statusEl.textContent !== text) {
+      statusEl.textContent = text;
+    }
+  }
+  const pct = it.percent == null ? 0 : Math.max(0, Math.min(100, Number(it.percent) || 0));
+  const fill = row.querySelector(".row-progress .progress-fill");
+  if (fill) fill.style.width = pct + "%";
+  const remEl = row.querySelector(".row-remaining");
+  const isActive = it.status === "downloading" || it.status === "paused";
+  const remaining = displayValue(it.remaining);
+  const text = remaining ? esc(shorten(remaining, 70)) : "";
+  if (remEl) {
+    if (text) remEl.innerHTML = text;
+    else remEl.remove();
+  } else if (text && isActive) {
+    const meta = row.querySelector(".row-meta:not(.row-remaining)");
+    const div = document.createElement("div");
+    div.className = "row-meta row-remaining";
+    div.innerHTML = text;
+    (meta ? meta.parentNode : row).insertBefore(div, meta ? meta.nextSibling : null);
+  }
 }
 
 function renderCompleted(snap) {
@@ -484,22 +594,25 @@ function depPill(dep) {
 
 function depDetail(dep) {
   if (!dep) return "Checking…";
-  if (!dep.found) return dep.detail || "Not found";
-  const version = String(dep.version || "").trim().split("\n")[0];
-  return shorten(version || dep.detail || dep.path || "", 80);
+  if (!dep.found) return displayValue(dep.detail) || "Not found";
+  const version = displayValue(dep.version).split("\n")[0];
+  return shorten(version || displayValue(dep.detail) || dep.path || "", 80);
 }
 
 function renderDeps(snap) {
   const install = installStateOf(snap);
   const sigKey = {
     deps: snap.deps, checking: snap.deps_checking, webview2: snap.webview2,
-    install: { running: install.running, percent: install.percent, error: install.error, done: install.done },
+    install: {
+      running: install.running, percent: install.percent, error: install.error,
+      done: install.done, message: install.message || "",
+    },
   };
   if (sigChanged("depsinstall", sigKey)) {
     const deps = snap.deps;
     const rows = [];
     const addRow = (label, dep) => {
-      rows.push(`<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (dep.version || dep.detail || "") : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`);
+      rows.push(`<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (displayValue(dep.version) || displayValue(dep.detail)) : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`);
     };
     if (!deps) {
       rows.push('<li class="dep-row"><span class="dep-name">Tools</span><span class="dep-detail">Checking…</span><span class="pill dep-pill checking">Checking</span></li>');
@@ -800,13 +913,16 @@ function renderWelcome(snap) {
     $("welcomeChecklist").innerHTML = rows
       .map(
         ([label, dep]) =>
-          `<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (dep.version || dep.detail || "") : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`
+          `<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (displayValue(dep.version) || displayValue(dep.detail)) : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`
       )
       .join("");
   }
   const msg = w.message || "";
   if (msg && msg !== welcomeLastMessage) {
     welcomeLastMessage = msg;
+    /* Once the run is producing output, a stale startup error must not
+       outlive the failure that caused it. */
+    if (w.running || w.percent != null || allReady) welcomeStartError = "";
     welcomeLogLines.push(msg);
     if (welcomeLogLines.length > 6) welcomeLogLines = welcomeLogLines.slice(-6);
     const logEl = $("welcomeLog");
@@ -874,11 +990,13 @@ function openWelcomeModal() {
   $("welcomeLog").textContent = "";
   $("welcomeModal").classList.remove("hidden");
   if (snapshot) renderWelcome(snapshot);
+  trapModalFocus($("welcomeModal"));
 }
 
 function closeWelcomeModal() {
   welcomeOpen = false;
   $("welcomeModal").classList.add("hidden");
+  releaseModalFocus();
 }
 
 async function finishWelcome() {
@@ -1012,19 +1130,29 @@ function updateDownloadLabel() {
 }
 
 function showPreview(data) {
-  info = data;
   $("previewCard").classList.remove("hidden");
-  $("previewTitle").textContent = data.title || "Untitled";
+  /* The preview now belongs to this URL: drop any range carried over from a
+     previously previewed playlist so it can't silently apply here. */
+  $("rangeStart").value = "1";
+  $("rangeEnd").value = "";
+  const fetchedUrl = displayValue(data.url) || $("urlInput").value.trim();
+  info = data;
+  info.url = fetchedUrl;
+  $("previewTitle").textContent = displayValue(data.title) || "Untitled";
   const parts = [];
-  if (data.uploader) parts.push(data.uploader);
-  if (data.duration_label) parts.push(data.duration_label);
-  if (data.count) parts.push(`${data.count} videos`);
+  const uploader = displayValue(data.uploader);
+  if (uploader) parts.push(uploader);
+  const duration = displayValue(data.duration_label);
+  if (duration) parts.push(duration);
+  const count = displayValue(data.count);
+  if (data.count && count) parts.push(`${count} videos`);
   if (data.is_playlist) parts.push("Playlist");
   $("previewMeta").textContent = parts.join(" · ");
   const img = $("previewThumb");
   const ph = $("previewThumbPh");
-  if (data.thumbnail) {
-    img.src = data.thumbnail;
+  const thumbnail = displayValue(data.thumbnail);
+  if (thumbnail) {
+    img.src = thumbnail;
     img.hidden = false;
     ph.style.display = "none";
     img.onerror = () => {
@@ -1045,7 +1173,23 @@ function hidePreview() {
   $("previewCard").classList.add("hidden");
 }
 
+/* The preview (and its playlist range) belongs to one URL — hide it as soon
+   as the input no longer matches, so a stale preview can't be downloaded. */
+function previewMatchesInput() {
+  if (!info) return true;
+  /* Empty/missing url (e.g. the demo sample) only matches an empty box. */
+  return String(info.url == null ? "" : info.url) === $("urlInput").value.trim();
+}
+
+function invalidatePreview() {
+  if (previewMatchesInput()) return;
+  info = null;
+  $("previewCard").classList.add("hidden");
+}
+
 async function doFetch() {
+  const btn = $("fetchBtn");
+  if (btn.disabled) return;
   const url = $("urlInput").value.trim();
   if (!url) {
     showToast("Enter a video or playlist link first.", true);
@@ -1055,7 +1199,6 @@ async function doFetch() {
     showToast("Link must start with http:// or https://.", true);
     return;
   }
-  const btn = $("fetchBtn");
   const original = btn.innerHTML;
   btn.disabled = true;
   btn.innerHTML = "Fetching…";
@@ -1100,18 +1243,24 @@ async function doDownload() {
     showToast("Demo mode — connect the app to download.");
     return;
   }
+  /* Only send the previewed info/range when it still belongs to the URL in
+     the box — otherwise playlist A's range would silently apply to B. */
+  const previewOk = previewMatchesInput();
+  const wantRange = $("modeSelect").value === "playlist" && previewOk;
+  const btn = $("downloadBtn");
+  btn.disabled = true;
   const payload = {
     url,
     quality: $("qualitySelect").value,
     container: $("formatSelect").value,
     mode: $("modeSelect").value,
-    start: $("modeSelect").value === "playlist" ? $("rangeStart").value || null : null,
-    end: $("modeSelect").value === "playlist" ? $("rangeEnd").value || null : null,
+    start: wantRange ? $("rangeStart").value || null : null,
+    end: wantRange ? $("rangeEnd").value || null : null,
     save_dir: (snapshot && snapshot.config && snapshot.config.last_folder) || "",
     open_after: $("openAfter").checked,
     embed_thumbnail: $("embedThumb").checked,
     embed_subtitles: $("embedSubs").checked,
-    info: info
+    info: previewOk && info
       ? { title: info.title, thumbnail: info.thumbnail, is_playlist: Boolean(info.is_playlist) }
       : null,
   };
@@ -1131,6 +1280,71 @@ async function doDownload() {
     await refreshNow();
   } catch (err) {
     showToast(String(err && err.message ? err.message : err), true);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ---------------- Modal focus management ---------------- */
+
+const FOCUSABLE_SEL = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+let modalReturnFocus = null;
+let modalTrapHandler = null;
+
+function focusableIn(container) {
+  if (!container || !container.querySelectorAll) return [];
+  return Array.prototype.slice.call(container.querySelectorAll(FOCUSABLE_SEL));
+}
+
+/* Move focus into a dialog: remember the trigger, focus the first focusable
+   element (or the dialog itself, which carries tabindex="-1"), and trap Tab. */
+function trapModalFocus(container) {
+  releaseModalFocus();
+  const prev = document.activeElement;
+  modalReturnFocus = prev && prev !== document.body ? prev : null;
+  const first = focusableIn(container)[0];
+  const target = first || container;
+  if (target && typeof target.focus === "function") {
+    try { target.focus(); } catch (e) { /* ignore */ }
+  }
+  modalTrapHandler = (e) => {
+    if (e.key !== "Tab") return;
+    const items = focusableIn(container);
+    if (!items.length) {
+      e.preventDefault();
+      if (container.focus) container.focus();
+      return;
+    }
+    const active = document.activeElement;
+    const inside = container.contains ? container.contains(active) : false;
+    if (!inside) {
+      e.preventDefault();
+      items[0].focus();
+      return;
+    }
+    const firstEl = items[0];
+    const lastEl = items[items.length - 1];
+    if (e.shiftKey && active === firstEl) {
+      e.preventDefault();
+      lastEl.focus();
+    } else if (!e.shiftKey && active === lastEl) {
+      e.preventDefault();
+      firstEl.focus();
+    }
+  };
+  document.addEventListener("keydown", modalTrapHandler, true);
+}
+
+/* Remove the trap and hand focus back to whatever opened the dialog. */
+function releaseModalFocus() {
+  if (modalTrapHandler && document.removeEventListener) {
+    document.removeEventListener("keydown", modalTrapHandler, true);
+  }
+  modalTrapHandler = null;
+  const el = modalReturnFocus;
+  modalReturnFocus = null;
+  if (el && el !== document.body && typeof el.focus === "function") {
+    try { el.focus(); } catch (e) { /* detached */ }
   }
 }
 
@@ -1166,11 +1380,13 @@ async function openLogs() {
   logsOpen = true;
   $("logsPre").textContent = "";
   logsOffset = 0;
+  trapModalFocus($("logsModal"));
   if (demo || !api()) {
     $("logsPre").textContent = "Demo mode — the app log will appear here.\nDownload started: https://www.youtube.com/watch?v=demo1\nAll tools ready.";
     return;
   }
   await pollLogsOnce();
+  if (!logsOpen) return; /* closed while the first fetch was in flight */
   if (logsTimer) clearInterval(logsTimer);
   logsTimer = setInterval(pollLogsOnce, 500);
 }
@@ -1182,6 +1398,7 @@ function closeLogs() {
     clearInterval(logsTimer);
     logsTimer = null;
   }
+  releaseModalFocus();
 }
 
 /* ---------------- Updates modal / install app actions ---------------- */
@@ -1189,8 +1406,8 @@ function closeLogs() {
 function openUpdateModal(uOpt) {
   const u = uOpt || currentUpdate(snapshot);
   if (!u.latest) return;
-  $("updateModalLine").textContent = `StreamGet v${u.latest} is available (you have v${u.current}).`;
-  $("updateNotes").textContent = u.notes || "";
+  $("updateModalLine").textContent = `StreamGet v${displayValue(u.latest)} is available (you have v${displayValue(u.current)}).`;
+  $("updateNotes").textContent = displayValue(u.notes);
   const assetsEl = $("updateAssets");
   if (u.assets && u.assets.length) {
     assetsEl.textContent = "Assets: " + u.assets.join(", ");
@@ -1202,12 +1419,14 @@ function openUpdateModal(uOpt) {
   $("updateModal").classList.remove("hidden");
   updateOpen = true;
   renderUpdateDownload(currentUpdate(snapshot));
+  trapModalFocus($("updateModal"));
 }
 
 function closeUpdateModal() {
   updateOpen = false;
   updateInstallStarting = false;
   $("updateModal").classList.add("hidden");
+  releaseModalFocus();
 }
 
 function dismissUpdateModal() {
@@ -1484,18 +1703,12 @@ function bindControls() {
   $("urlInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") doFetch();
   });
+  $("urlInput").addEventListener("input", invalidatePreview);
   $("modeSelect").addEventListener("change", syncMode);
 
   $("pasteBtn").addEventListener("click", async () => {
+    /* The backend exposes no paste_text method — clipboard API or hint only. */
     const fallback = async () => {
-      const a = api();
-      if (a && typeof a.paste_text === "function") {
-        try {
-          const text = await a.paste_text();
-          if (text) $("urlInput").value = String(text).trim();
-          return;
-        } catch (e) { /* fall through to toast */ }
-      }
       showToast("Clipboard access is unavailable — press Ctrl+V in the URL box.", true);
     };
     if (navigator.clipboard && navigator.clipboard.readText) {
@@ -1503,6 +1716,7 @@ function bindControls() {
         const text = await navigator.clipboard.readText();
         if (text) {
           $("urlInput").value = text.trim();
+          invalidatePreview();
           return;
         }
       } catch (e) {
@@ -1763,8 +1977,10 @@ async function startReal() {
     return;
   }
   if (queryTheme) applyThemeVisual(queryTheme);
-  else if (saved) applyTheme(saved);
-  else if (snapshot && snapshot.config) applyTheme(snapshot.config.theme);
+  else if (saved) applyThemeSetting(saved);
+  /* No explicit choice anywhere: adopt the backend/config theme ("system"
+     resolves through the OS preference). Never persisted here. */
+  else applyThemeSetting((snapshot && snapshot.config && snapshot.config.theme) || "system");
   syncPreviewDefaults(snapshot);
   renderDynamic(snapshot, true);
   maybeShowWelcome();
@@ -1795,7 +2011,7 @@ function startDemo() {
     saved = localStorage.getItem("streamget-theme");
   } catch (e) { /* ignore */ }
   if (queryTheme) applyThemeVisual(queryTheme);
-  else applyTheme(saved || (snapshot.config && snapshot.config.theme) || "dark");
+  else applyThemeSetting(saved || (snapshot.config && snapshot.config.theme) || "system");
   syncPreviewDefaults(snapshot);
   renderDynamic(snapshot, true);
   showPreview({
@@ -1829,8 +2045,11 @@ function boot() {
   try {
     saved = localStorage.getItem("streamget-theme");
   } catch (e) { /* ignore */ }
+  /* Visual-only during boot: never persist here, or the saved choice would be
+     overwritten with "dark" before startReal/startDemo can read it back. */
   if (queryTheme) applyThemeVisual(queryTheme);
-  else applyTheme(saved || "dark");
+  else applyThemeSetting(saved || "system");
+  watchSystemTheme();
   bindControls();
   syncMode();
   if (api()) {

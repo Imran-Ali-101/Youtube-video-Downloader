@@ -47,14 +47,31 @@ To uninstall, delete `StreamGet.exe` on Windows, or run `sudo apt remove streamg
 
 ## Run from source
 
+Linux/macOS:
+
 ```sh
 python3 downloader.py
 ```
+
+Windows:
+
+```sh
+py downloader.py
+```
+
+(or `python downloader.py`)
 
 The download engine is standard-library only; the HTML interface needs pywebview. On first run a small bootstrap window installs the pywebview libraries into your user folder (internet needed), or install them yourself with `pip install pywebview`. Two optional fallbacks when running from source:
 
 - `pip install yt-dlp` lets StreamGet use yt-dlp as a Python module (`python -m yt_dlp`)
 - Put ffmpeg on your PATH, or let the setup wizard download it on first run
+
+## Run tests
+
+```sh
+python -m pip install pytest
+python -m pytest tests -q
+```
 
 ## Build
 
@@ -64,7 +81,7 @@ Windows (portable EXE, PyInstaller only — yt-dlp and ffmpeg are intentionally 
 pyinstaller --onefile --windowed --name StreamGet --icon logo.ico --add-data "logo.ico;." --add-data "logo.png;." --add-data "webui;." --exclude-module yt_dlp downloader.py
 ```
 
-Linux (`.deb`): the package ships `downloader.py`, `web_api.py`, `app_paths.py`, `deps.py`, and `engine.py` plus the `webui/` HTML/CSS/JS files, a launcher script, a desktop entry, an icon, and a `DEBIAN/control` file (depending on `python3`, `python3-gi`, and a WebKitGTK variant), assembled and built with `dpkg-deb --build`. See `.github/workflows/build.yml` for the exact steps. Releases are built by GitHub Actions on every push to `main`.
+Linux (`.deb`): the package ships `downloader.py`, `web_api.py`, `app_paths.py`, `deps.py`, `engine.py`, and `runtime_imports.py` plus the `webui/` HTML/CSS/JS files, a launcher script, a desktop entry, an icon, and the `DEBIAN/control`, `postinst`, and `postrm` maintainer scripts (depending on `python3`, `python3-gi`, and a WebKitGTK variant), assembled and built with `dpkg-deb --build`. See `.github/workflows/build.yml` for the exact steps. Releases are built by GitHub Actions on every push to `main`.
 
 ## Troubleshooting
 
