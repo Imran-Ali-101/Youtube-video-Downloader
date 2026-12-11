@@ -65,6 +65,18 @@ _INFO_TEMPLATE = "%(title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f
 _PLAYLIST_INFO_TEMPLATE = "%(playlist_title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(playlist_count)s"
 _ALLOWED_QUALITIES = {"best", "4320", "2160", "1440", "1080", "720", "480", "360"}
 _ALLOWED_CONTAINERS = {"mp4", "webm", "best"}
+_ALLOWED_COOKIES_BROWSERS = {
+    "",
+    "firefox",
+    "chrome",
+    "chromium",
+    "edge",
+    "brave",
+    "opera",
+    "vivaldi",
+    "safari",
+    "whale",
+}
 _THUMB_MIME = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -476,6 +488,7 @@ def _response_etag(resp) -> str | None:
 
 _ORIGINAL_APP_DATA_DIR = app_data_dir
 _ORIGINAL_YTDLP_COMMAND = ytdlp_command
+_ORIGINAL_FIND_FFMPEG = find_ffmpeg
 
 
 def _resolve_app_data_dir() -> Path:
@@ -896,6 +909,7 @@ class Api:
             "open_after": bool(cfg.get("open_after", False)),
             "embed_thumbnail": bool(cfg.get("embed_thumbnail", False)),
             "embed_subtitles": bool(cfg.get("embed_subtitles", False)),
+            "cookies_browser": str(cfg.get("cookies_browser", "")),
             "onboarded": bool(cfg.get("onboarded", False)),
         }
 
@@ -1314,6 +1328,7 @@ class Api:
             embed_thumbnail=item.embed_thumbnail,
             embed_subtitles=item.embed_subtitles,
             no_playlist=(item.mode != "playlist"),
+            cookies_from_browser=(self.config.get("cookies_browser") or None),
         )
         # Compatibility: an older engine's DownloadRequest may not accept
         # every flag. Keep only the kwargs it actually declares (instead of
@@ -1871,6 +1886,10 @@ class Api:
             theme_value = str(payload.get("theme") or "").strip().lower()
             if theme_value in {"light", "dark"}:
                 updates["theme"] = theme_value
+        if "cookies_browser" in payload:
+            cookies_value = str(payload.get("cookies_browser") or "").strip().lower()
+            if cookies_value in _ALLOWED_COOKIES_BROWSERS:
+                updates["cookies_browser"] = cookies_value
         with self.lock:
             if updates:
                 try:
@@ -2308,6 +2327,93 @@ class Api:
         except Exception as exc:
             return {"error": str(exc)}
 
+    def update_ffmpeg(self) -> dict:
+        """Explicitly (re)install the latest ffmpeg, even if one is present.
+
+        Mirrors update_ytdlp(): the install is unconditional (never skipped
+        based on the currently installed version) and the freshly installed
+        binary is version-checked afterwards when possible.
+        """
+        try:
+            with self._console_lock:
+                if self._console_state.get("running"):
+                    return {"error": "Another install is already running."}
+                self._console_state = {"running": True, "command": "Updating ffmpeg...", "done": False, "error": None}
+            cancel_event = threading.Event()
+
+            def worker() -> None:
+                try:
+                    def cb(percent, msg):
+                        prefix = "" if percent is None else str(percent)
+                        line = f"{prefix} {msg}".strip()
+                        if line:
+                            self._console_append(line)
+
+                    # Unconditional: never skip based on the current version.
+                    install_result = deps.install_ffmpeg(cb, cancel_event.is_set)
+
+                    version_text = ""
+                    try:
+                        ffmpeg_path = None
+                        # find_ffmpeg() is canonical via deps; honour a
+                        # web_api-level patch of find_ffmpeg too (the
+                        # convention used by _make_request tests).
+                        _module_ffmpeg_fn = globals().get("find_ffmpeg")
+                        if (
+                            _module_ffmpeg_fn is not None
+                            and _module_ffmpeg_fn is not _ORIGINAL_FIND_FFMPEG
+                        ):
+                            ffmpeg_path = _module_ffmpeg_fn()
+                        else:
+                            try:
+                                ffmpeg_path = deps.find_ffmpeg()
+                            except Exception:
+                                ffmpeg_path = None
+                        if not ffmpeg_path and install_result:
+                            ffmpeg_path = install_result
+                        if ffmpeg_path:
+                            if isinstance(ffmpeg_path, (list, tuple)):
+                                cmd = [str(part) for part in ffmpeg_path]
+                            else:
+                                cmd = [str(ffmpeg_path)]
+                            if cmd and cmd[0]:
+                                version_result = subprocess.run(
+                                    [*cmd, "-version"],
+                                    capture_output=True,
+                                    text=True,
+                                    timeout=10,
+                                    **subprocess_no_window(),
+                                )
+                                for ver_line in _decode_output(
+                                    getattr(version_result, "stdout", "")
+                                ).splitlines():
+                                    cleaned = ver_line.strip()
+                                    if cleaned:
+                                        version_text = cleaned
+                                        break
+                    except Exception:
+                        version_text = ""
+                    message = (
+                        f"ffmpeg updated: {version_text}" if version_text else "ffmpeg updated."
+                    )
+                    self._console_append(message)
+                    with self._console_lock:
+                        self._console_state["command"] = message
+                except Exception as exc:
+                    err = str(exc) or "ffmpeg update failed."
+                    self._console_append(err)
+                    with self._console_lock:
+                        self._console_state["error"] = err
+                finally:
+                    with self._console_lock:
+                        self._console_state["running"] = False
+                        self._console_state["done"] = True
+
+            threading.Thread(target=worker, daemon=True).start()
+            return {"started": True}
+        except Exception as exc:
+            return {"error": str(exc)}
+
     # ------------------------------------------------------------------
     # Update check (GitHub Releases)
     # ------------------------------------------------------------------
@@ -2650,15 +2756,12 @@ class Api:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        # Do not auto-close: the updater script waits for this process to
+        # exit, copies the new exe, and relaunches. The UI shows a Restart
+        # button (restart_required) and restart_app() closes the window.
         with self._update_download_lock:
-            self._update_download["message"] = "Update installed. Restarting…"
-            self._update_download["restart_required"] = False
-        window = getattr(self, "_window", None)
-        if window is not None:
-            try:
-                threading.Timer(0.8, window.destroy).start()
-            except Exception:
-                pass
+            self._update_download["message"] = "Update downloaded. Restart to finish."
+            self._update_download["restart_required"] = True
 
     def _apply_linux_update(self, deb_path) -> int | None:
         """Spawn pkexec/apt and wait for it (runs in the worker thread).
@@ -2769,6 +2872,80 @@ class Api:
             "location": str(_install_dir()),
             "running_from": sys.executable,
         }
+
+    def restart_app(self) -> dict:
+        """Relaunch StreamGet as a detached replacement, then close.
+
+        Windows frozen builds with a downloaded update only close: the
+        updater script spawned by _apply_windows_update waits for this
+        process to exit, copies the new exe over the installed one, and
+        launches it -- spawning another copy here would race that script.
+        """
+        try:
+            is_windows = sys.platform.startswith("win")
+            close_only = False
+            cmd: list[str] | None = None
+            popen_kwargs: dict[str, Any] = {}
+            if is_windows:
+                popen_kwargs = {
+                    "creationflags": getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                }
+                if getattr(sys, "frozen", False):
+                    restart_required = False
+                    download_lock = getattr(self, "_update_download_lock", None)
+                    if download_lock is not None:
+                        with download_lock:
+                            download_state = getattr(self, "_update_download", None) or {}
+                            restart_required = bool(download_state.get("restart_required"))
+                    else:
+                        download_state = getattr(self, "_update_download", None) or {}
+                        restart_required = bool(download_state.get("restart_required"))
+                    if restart_required:
+                        # Updater script relaunches after we exit; just close.
+                        close_only = True
+                    else:
+                        cmd = [sys.executable]
+                else:
+                    script = Path(__file__).resolve().parent / "downloader.py"
+                    cmd = [sys.executable, str(script)] if script.exists() else [sys.executable]
+            else:
+                popen_kwargs = {"start_new_session": True}
+                installed_launcher = False
+                if sys.platform.startswith("linux"):
+                    try:
+                        installed_launcher = bool(
+                            Path("/usr/share/streamget").exists()
+                            and shutil.which("streamget")
+                        )
+                    except Exception:
+                        installed_launcher = False
+                if installed_launcher:
+                    cmd = ["streamget"]
+                else:
+                    script = Path(__file__).resolve().parent / "downloader.py"
+                    cmd = [sys.executable, str(script)] if script.exists() else [sys.executable]
+
+            if not close_only:
+                try:
+                    subprocess.Popen(
+                        cmd,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        **popen_kwargs,
+                    )
+                except Exception as exc:
+                    return {"error": str(exc) or "Could not restart StreamGet."}
+
+            window = getattr(self, "_window", None)
+            if window is not None:
+                try:
+                    threading.Timer(0.3, window.destroy).start()
+                except Exception:
+                    pass
+            return {"ok": True}
+        except Exception as exc:
+            return {"error": str(exc)}
 
     def close_app(self) -> dict:
         try:

@@ -778,6 +778,62 @@ class TestEngineFixes:
         assert _with_tool_hint(msg) == msg
 
 
+    def test_cookies_from_browser_flag(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/v",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            cookies_from_browser="firefox",
+        )
+        cmd = build_command(req)
+        i = cmd.index("--cookies-from-browser")
+        assert cmd[i + 1] == "firefox"
+        assert i < cmd.index("--")
+
+        req2 = DownloadRequest(url="https://example.com/v", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"], cookies_from_browser=None)
+        cmd2 = build_command(req2)
+        assert "--cookies-from-browser" not in cmd2
+
+        req3 = DownloadRequest(url="https://example.com/v", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"], cookies_from_browser="  ")
+        cmd3 = build_command(req3)
+        assert "--cookies-from-browser" not in cmd3
+
+    def test_bot_check_error_gets_cookies_hint_once_and_dedups(self, tmp_path: Path):
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        wrapper = tmp_path / "wrapper_bot.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import sys\n"
+            "print(\"ERROR: [youtube] abc: Sign in to confirm you're not a bot. This helps protect our community.\", flush=True)\n"
+            "print(\"ERROR: [youtube] abc: Sign in to confirm you're not a bot. This helps protect our community.\", flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        hint = "choose your browser under YouTube cookies in Settings & Paths."
+        assert result.failed == 1
+        assert len(result.errors) == 1
+        assert result.errors[0].count(hint) == 1
+        assert "not a bot" in result.errors[0].lower()
+        err_events = [e for e in events if e.type == "error" and "not a bot" in e.message.lower()]
+        assert len(err_events) == 1
+        assert err_events[0].message.count(hint) == 1
+
+    def test_403_and_bot_hints_both_once(self):
+        from engine import _with_tool_hint
+        msg = "ERROR: HTTP Error 403: Forbidden. Sign in to confirm you're not a bot"
+        out = _with_tool_hint(msg)
+        assert out.count("update yt-dlp in Settings & Paths (YouTube changed; older yt-dlp gets HTTP 403).") == 1
+        assert out.count("choose your browser under YouTube cookies in Settings & Paths.") == 1
+        # idempotent
+        assert _with_tool_hint(out) == out
+
+
 class TestBuildCommandFlags:
     def test_embed_and_no_playlist_flags(self, tmp_path: Path):
         req = DownloadRequest(

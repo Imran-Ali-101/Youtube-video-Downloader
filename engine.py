@@ -31,6 +31,8 @@ MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".flac", ".opus",
 _COMPONENT_RE = re.compile(r"\.f\d{3,4}\.")
 _YTDLP_403_HINT = " - Hint: update yt-dlp in Settings & Paths (YouTube changed; older yt-dlp gets HTTP 403)."
 _YTDLP_403_MARKERS = ("http error 403", "forbidden", "unable to download video data")
+_YTDLP_BOT_HINT = " - Hint: choose your browser under YouTube cookies in Settings & Paths."
+_YTDLP_BOT_MARKERS = ("sign in to confirm", "not a bot", "confirm you're not a bot")
 
 
 def _with_tool_hint(msg: str) -> str:
@@ -38,10 +40,11 @@ def _with_tool_hint(msg: str) -> str:
     if not text:
         return text
     lower = text.lower()
-    if "update yt-dlp" in lower:
-        return text
-    if any(marker in lower for marker in _YTDLP_403_MARKERS):
-        return text + _YTDLP_403_HINT
+    if "update yt-dlp" not in lower and any(marker in lower for marker in _YTDLP_403_MARKERS):
+        text = text + _YTDLP_403_HINT
+        lower = text.lower()
+    if "youtube cookies" not in lower and any(marker in lower for marker in _YTDLP_BOT_MARKERS):
+        text = text + _YTDLP_BOT_HINT
     return text
 
 
@@ -189,6 +192,7 @@ class DownloadRequest:
     embed_thumbnail: bool = False
     embed_subtitles: bool = False
     no_playlist: bool = False
+    cookies_from_browser: str | None = None
 
 
 @dataclass
@@ -266,6 +270,10 @@ def build_command(req: DownloadRequest) -> list[str]:
 
     if req.ffmpeg_path is not None:
         cmd += ["--ffmpeg-location", str(req.ffmpeg_path.parent)]
+
+    cookies_from_browser = (req.cookies_from_browser or "").strip()
+    if cookies_from_browser:
+        cmd += ["--cookies-from-browser", cookies_from_browser]
 
     has_playlist_range = (
         (req.playlist_start is not None and req.playlist_start > 1)

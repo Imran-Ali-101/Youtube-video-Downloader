@@ -11,7 +11,7 @@ APP_NAME = "StreamGet"
 # IMPORTANT: bump APP_VERSION on every release. Update checks compare this value
 # against the latest GitHub release version (release body/name/tag), so leaving it
 # stale makes the app report "up to date" even when a newer build exists.
-APP_VERSION = "3.1.2"
+APP_VERSION = "3.1.3"
 HISTORY_LIMIT = 200
 
 DEFAULT_CONFIG = {
@@ -20,6 +20,7 @@ DEFAULT_CONFIG = {
     "onboarded": False,
     "quality": "1080",
     "container": "mp4",
+    "cookies_browser": "",
 }
 
 

@@ -1874,3 +1874,317 @@ def test_update_ytdlp_failure_sets_console_error(api, monkeypatch):
     assert state["done"] is True
     assert state["error"] == "network gone"
     assert "network gone" in api.get_install_console(0)["lines"]
+
+
+# ---------------------------------------------------------------------------
+# Cookies config, update_ffmpeg, restart_app, windows update flow
+# ---------------------------------------------------------------------------
+
+def test_cookies_browser_config_roundtrip_and_validation(api):
+    assert api.get_state()["config"]["cookies_browser"] == ""
+
+    result = api.save_settings({"cookies_browser": " Firefox "})
+    assert result["ok"] is True
+    assert result["config"]["cookies_browser"] == "firefox"
+    assert api.get_state()["config"]["cookies_browser"] == "firefox"
+    assert app_paths.load_config()["cookies_browser"] == "firefox"
+
+    # Unknown values are silently rejected (previous value kept).
+    result2 = api.save_settings({"cookies_browser": "not-a-browser"})
+    assert result2["ok"] is True
+    assert result2["config"]["cookies_browser"] == "firefox"
+    assert app_paths.load_config()["cookies_browser"] == "firefox"
+
+    for browser in ("chrome", "chromium", "edge", "brave", "opera", "vivaldi", "safari", "whale"):
+        saved = api.save_settings({"cookies_browser": browser.upper()})
+        assert saved["config"]["cookies_browser"] == browser
+
+    cleared = api.save_settings({"cookies_browser": ""})
+    assert cleared["config"]["cookies_browser"] == ""
+    assert app_paths.load_config()["cookies_browser"] == ""
+
+
+def test_make_request_passes_cookies_from_browser(api, tmp_path, monkeypatch):
+    from dataclasses import dataclass, field as dc_field
+
+    @dataclass
+    class FakeRequest:
+        url: str
+        save_dir: Path
+        quality: str = "1080"
+        container: str = "mp4"
+        playlist_start: object = None
+        playlist_end: object = None
+        ytdlp_cmd: list = dc_field(default_factory=list)
+        ffmpeg_path: object = None
+        embed_thumbnail: bool = False
+        embed_subtitles: bool = False
+        no_playlist: bool = False
+        cookies_from_browser: object = None
+
+    monkeypatch.setattr(web_api, "DownloadRequest", FakeRequest)
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    item = _audit_item(api, tmp_path, 1)
+
+    api.config["cookies_browser"] = "firefox"
+    req = api._make_request(item)
+    assert req.cookies_from_browser == "firefox"
+
+    api.config["cookies_browser"] = ""
+    req2 = api._make_request(item)
+    assert req2.cookies_from_browser is None
+
+
+def test_update_ffmpeg_installs_even_when_present(api, monkeypatch):
+    from types import SimpleNamespace
+
+    install_calls = []
+
+    def fake_install_ffmpeg(cb, cancel):
+        install_calls.append((cb, cancel))
+        cb(None, "Downloading ffmpeg...")
+        cb(100, "ffmpeg installed successfully.")
+        return Path("/fake/ffmpeg")
+
+    monkeypatch.setattr(web_api.deps, "install_ffmpeg", fake_install_ffmpeg)
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: Path("/fake/ffmpeg"))
+
+    version_calls = []
+
+    def fake_run(args, **kwargs):
+        version_calls.append((list(args), kwargs))
+        return SimpleNamespace(
+            stdout="ffmpeg version 7.1.1 Copyright (c) the FFmpeg developers\nbuilt with gcc\n",
+            stderr="",
+            returncode=0,
+        )
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+
+    assert api.update_ffmpeg() == {"started": True}
+    state = _poll_console_done(api)
+    assert len(install_calls) == 1
+    assert state["running"] is False
+    assert state["done"] is True
+    assert state["error"] is None
+    assert state["command"] == "ffmpeg updated: ffmpeg version 7.1.1 Copyright (c) the FFmpeg developers"
+    assert any(
+        "ffmpeg updated: ffmpeg version 7.1.1" in line
+        for line in api.get_install_console(0)["lines"]
+    )
+    assert version_calls
+    assert version_calls[0][0][0] == "/fake/ffmpeg"
+    assert "-version" in version_calls[0][0]
+    assert version_calls[0][1].get("timeout")
+
+
+def test_update_ffmpeg_refuses_while_console_running(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        web_api.deps, "install_ffmpeg", lambda cb, cancel: calls.append((cb, cancel))
+    )
+    with api._console_lock:
+        api._console_state = {
+            "running": True,
+            "command": "Updating yt-dlp...",
+            "done": False,
+            "error": None,
+        }
+    result = api.update_ffmpeg()
+    assert result == {"error": "Another install is already running."}
+    assert calls == []
+
+
+def test_update_ffmpeg_failure_sets_console_error(api, monkeypatch):
+    def fake_install_ffmpeg(cb, cancel):
+        raise RuntimeError("ffmpeg download failed")
+
+    monkeypatch.setattr(web_api.deps, "install_ffmpeg", fake_install_ffmpeg)
+    assert api.update_ffmpeg() == {"started": True}
+    state = _poll_console_done(api)
+    assert state["running"] is False
+    assert state["done"] is True
+    assert state["error"] == "ffmpeg download failed"
+    assert "ffmpeg download failed" in api.get_install_console(0)["lines"]
+
+
+def test_update_ffmpeg_fallback_message_when_version_unreadable(api, monkeypatch):
+    monkeypatch.setattr(web_api.deps, "install_ffmpeg", lambda cb, cancel: None)
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(web_api.deps, "find_ffmpeg", lambda: None)
+    assert api.update_ffmpeg() == {"started": True}
+    state = _poll_console_done(api)
+    assert state["done"] is True
+    assert state["error"] is None
+    assert state["command"] == "ffmpeg updated."
+
+
+class _FakeWindow:
+    def __init__(self):
+        self.destroy_calls = 0
+
+    def destroy(self):
+        self.destroy_calls += 1
+
+
+class _FakeTimer:
+    instances = []
+
+    def __init__(self, delay, function, *args, **kwargs):
+        self.delay = delay
+        self.function = function
+        self.args = args
+        _FakeTimer.instances.append(self)
+
+    def start(self):
+        self.function(*self.args)
+
+
+def _setup_restart(api, monkeypatch):
+    _FakeTimer.instances = []
+    monkeypatch.setattr(web_api.threading, "Timer", _FakeTimer)
+    popen_calls = []
+
+    def fake_popen(cmd, *args, **kwargs):
+        popen_calls.append((list(cmd), kwargs))
+        return object()
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
+    window = _FakeWindow()
+    api.set_window(window)
+    return window, popen_calls
+
+
+def _patch_streamget_dir_exists(monkeypatch, exists):
+    real_exists = Path.exists
+
+    def fake_exists(self):
+        if str(self) == "/usr/share/streamget":
+            return exists
+        return real_exists(self)
+
+    monkeypatch.setattr(Path, "exists", fake_exists)
+
+
+def test_restart_app_linux_installed_launcher(api, monkeypatch):
+    window, popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _patch_streamget_dir_exists(monkeypatch, True)
+    monkeypatch.setattr(
+        web_api.shutil,
+        "which",
+        lambda name: "/usr/bin/streamget" if name == "streamget" else None,
+    )
+    result = api.restart_app()
+    assert result == {"ok": True}
+    assert popen_calls[0][0] == ["streamget"]
+    kwargs = popen_calls[0][1]
+    assert kwargs["stdin"] == subprocess.DEVNULL
+    assert kwargs["stdout"] == subprocess.DEVNULL
+    assert kwargs["stderr"] == subprocess.DEVNULL
+    assert kwargs["start_new_session"] is True
+    assert _FakeTimer.instances[0].delay == 0.3
+    assert window.destroy_calls == 1
+
+
+def test_restart_app_linux_source_fallback(api, monkeypatch):
+    window, popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _patch_streamget_dir_exists(monkeypatch, False)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
+    script = Path(web_api.__file__).resolve().parent / "downloader.py"
+    result = api.restart_app()
+    assert result == {"ok": True}
+    assert popen_calls[0][0] == [sys.executable, str(script)]
+    assert Path(popen_calls[0][0][1]).exists()
+    assert popen_calls[0][1]["start_new_session"] is True
+    assert window.destroy_calls == 1
+
+
+def test_restart_app_windows_frozen_close_only_when_update_pending(api, monkeypatch):
+    window, popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with api._update_download_lock:
+        api._update_download["restart_required"] = True
+    result = api.restart_app()
+    assert result == {"ok": True}
+    # The updater script relaunches after exit; spawning here would race it.
+    assert popen_calls == []
+    assert window.destroy_calls == 1
+
+
+def test_restart_app_windows_frozen_spawns_exe_without_pending_update(api, monkeypatch):
+    window, popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with api._update_download_lock:
+        api._update_download["restart_required"] = False
+    result = api.restart_app()
+    assert result == {"ok": True}
+    assert popen_calls[0][0] == [sys.executable]
+    kwargs = popen_calls[0][1]
+    assert kwargs["creationflags"] == getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+    assert "start_new_session" not in kwargs
+    assert window.destroy_calls == 1
+
+
+def test_restart_app_windows_source_run(api, monkeypatch):
+    window, popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", False, raising=False)
+    script = Path(web_api.__file__).resolve().parent / "downloader.py"
+    result = api.restart_app()
+    assert result == {"ok": True}
+    assert popen_calls[0][0] == [sys.executable, str(script)]
+    assert window.destroy_calls == 1
+
+
+def test_restart_app_spawn_failure_keeps_window_open(api, monkeypatch):
+    window, _popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    _patch_streamget_dir_exists(monkeypatch, False)
+    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
+
+    def boom(*args, **kwargs):
+        raise OSError("spawn boom")
+
+    monkeypatch.setattr(web_api.subprocess, "Popen", boom)
+    result = api.restart_app()
+    assert "error" in result
+    assert "spawn boom" in result["error"]
+    assert window.destroy_calls == 0
+    assert _FakeTimer.instances == []
+
+
+def test_apply_windows_update_restart_required_no_autoclose(api, tmp_path, monkeypatch):
+    window, popen_calls = _setup_restart(api, monkeypatch)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "StreamGet.exe"))
+
+    new_exe = tmp_path / "updates" / "StreamGet.exe"
+    new_exe.parent.mkdir(parents=True, exist_ok=True)
+    new_exe.write_bytes(b"MZfake")
+
+    api._apply_windows_update(new_exe)
+
+    assert popen_calls
+    cmd = popen_calls[0][0]
+    assert cmd[0] == "powershell"
+    assert "-File" in cmd
+    script_text = Path(cmd[-1]).read_text(encoding="utf-8")
+    assert "Wait-Process -Id" in script_text
+    assert "Copy-Item -Force" in script_text
+    assert "Start-Process" in script_text
+
+    with api._update_download_lock:
+        state = dict(api._update_download)
+    assert state["message"] == "Update downloaded. Restart to finish."
+    assert state["restart_required"] is True
+    # No auto-close anymore: closing is restart_app()'s job.
+    assert window.destroy_calls == 0
+    assert _FakeTimer.instances == []

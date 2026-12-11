@@ -83,6 +83,7 @@ function demoSnapshot() {
     config: {
       quality: "1080",
       container: "mp4",
+      cookies_browser: "",
       last_folder: "/home/user/Videos",
       theme: "dark",
       open_after: false,
@@ -687,6 +688,7 @@ function renderAdvanced(snap) {
   const running = ic.running || advancedBusy;
   $("repairToolsBtn").disabled = running;
   $("updateYtdlpBtn").disabled = running;
+  $("updateFfmpegBtn").disabled = running;
   $("installPythonBtn").disabled = running;
   let pillState = "idle";
   if (ic.error) pillState = "error";
@@ -793,6 +795,13 @@ function renderUpdateDownload(u) {
   const text = d.error ? String(d.error) : starting ? "Starting download..." : d.message || "";
   status.textContent = text;
   status.className = "dim small" + (d.error ? " err" : "");
+
+  /* Show the restart button only after a successful download that requires
+     a restart; hide it otherwise (and on re-renders mid-download). */
+  const restartBtn = $("updateRestartBtn");
+  if (restartBtn) {
+    restartBtn.classList.toggle("hidden", !(d.done && !d.error && d.restart_required));
+  }
 
   /* Enabled again only for a retry: an error (or nothing started yet). */
   $("updateInstallBtn").disabled = Boolean(
@@ -1037,6 +1046,7 @@ function syncSettingsInputs(snap) {
   };
   syncSelect("settingsQuality", cfg.quality);
   syncSelect("settingsFormat", cfg.container);
+  syncSelect("settingsCookies", cfg.cookies_browser);
   syncCheck("settingsEmbedSubs", cfg.embed_subtitles);
   syncCheck("settingsEmbedThumb", cfg.embed_thumbnail);
   syncCheck("settingsOpenAfter", cfg.open_after);
@@ -1783,6 +1793,9 @@ function bindControls() {
     $("settingsFormat").value = e.target.value;
     savePartial({ container: e.target.value });
   });
+  $("settingsCookies").addEventListener("change", (e) => {
+    savePartial({ cookies_browser: e.target.value });
+  });
   $("settingsEmbedSubs").addEventListener("change", (e) => {
     $("embedSubs").checked = e.target.checked;
     savePartial({ embed_subtitles: e.target.checked });
@@ -1845,6 +1858,25 @@ function bindControls() {
     closeUpdateModal();
   });
   $("updateInstallBtn").addEventListener("click", doInstallUpdate);
+  $("updateRestartBtn").addEventListener("click", async () => {
+    const a = api();
+    if (demo || !a || typeof a.restart_app !== "function") {
+      showToast("Demo mode — restart is unavailable here.");
+      return;
+    }
+    try {
+      const res = await a.restart_app();
+      if (res && res.error) {
+        showToast(String(res.error), true);
+        return;
+      }
+      $("updateRestartBtn").disabled = true;
+      const status = $("updateDownloadStatus");
+      if (status) status.textContent = "Restarting…";
+    } catch (e) {
+      showToast(String(e && e.message ? e.message : e), true);
+    }
+  });
   $("updateModal").addEventListener("click", (e) => {
     if (e.target === $("updateModal")) closeUpdateModal();
   });
@@ -1856,6 +1888,7 @@ function bindControls() {
   $("uninstallAppBtn").addEventListener("click", doUninstallApp);
   $("repairToolsBtn").addEventListener("click", () => startAdvancedAction("repair_tools"));
   $("updateYtdlpBtn").addEventListener("click", () => startAdvancedAction("update_ytdlp"));
+  $("updateFfmpegBtn").addEventListener("click", () => startAdvancedAction("update_ffmpeg"));
   $("installPythonBtn").addEventListener("click", () => startAdvancedAction("install_python"));
   $("openPowershellBtn").addEventListener("click", () => startAdvancedAction("open_powershell"));
   $("clearConsoleBtn").addEventListener("click", clearInstallConsole);

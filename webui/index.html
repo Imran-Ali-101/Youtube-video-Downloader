@@ -13,7 +13,7 @@
     <div class="brand">
       <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v6"/><path d="M9.5 11.5 12 14l2.5-2.5"/><path d="M8.5 16.5h7"/></svg>
       <span class="brand-name">StreamGet</span>
-      <span id="verChip" class="chip">v3.1.2 • yt-dlp + ffmpeg</span>
+      <span id="verChip" class="chip">v3.1.3 • yt-dlp + ffmpeg</span>
     </div>
     <div class="top-actions">
       <div class="theme-seg" role="group" aria-label="Theme">
@@ -219,6 +219,12 @@
           </div>
 
           <div class="advanced-row">
+            <span class="advanced-label">Update ffmpeg</span>
+            <button id="updateFfmpegBtn" class="btn btn-ghost" type="button">Update ffmpeg</button>
+            <span class="dim small advanced-hint">Downloads the latest ffmpeg. Fixes missing or broken media processing.</span>
+          </div>
+
+          <div class="advanced-row">
             <span class="advanced-label">System Python (optional)</span>
             <button id="installPythonBtn" class="btn btn-ghost" type="button">Install Python (winget)</button>
             <span class="dim small advanced-hint">StreamGet on Windows doesn't need system Python (it embeds its own). Use this only for other tools that do.</span>
@@ -279,6 +285,20 @@
               <option value="webm">Video + Audio (WebM - Merged)</option>
               <option value="best">Best (auto)</option>
             </select>
+
+            <label class="field-label" for="settingsCookies">YouTube cookies</label>
+            <select id="settingsCookies">
+              <option value="">Off (no browser cookies)</option>
+              <option value="firefox">Firefox</option>
+              <option value="chrome">Chrome</option>
+              <option value="chromium">Chromium</option>
+              <option value="edge">Edge</option>
+              <option value="brave">Brave</option>
+              <option value="opera">Opera</option>
+              <option value="vivaldi">Vivaldi</option>
+              <option value="safari">Safari</option>
+            </select>
+            <div class="span2 dim small">Use your browser's YouTube login when YouTube asks you to confirm you're not a bot.</div>
 
             <label class="field-label span2" for="settingsFolder">Save location</label>
             <div class="folder-row span2">
@@ -348,6 +368,7 @@
       <button id="updateLaterBtn" class="btn btn-ghost" type="button">Later</button>
       <button id="updateOpenBtn" class="btn btn-ghost" type="button">Open release page</button>
       <button id="updateInstallBtn" class="btn btn-grad" type="button">Download &amp; install</button>
+      <button id="updateRestartBtn" class="btn btn-grad hidden" type="button">Restart StreamGet</button>
     </div>
   </div>
 </div>
