@@ -13,7 +13,7 @@
     <div class="brand">
       <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v6"/><path d="M9.5 11.5 12 14l2.5-2.5"/><path d="M8.5 16.5h7"/></svg>
       <span class="brand-name">StreamGet</span>
-      <span id="verChip" class="chip">v2.2.0 • yt-dlp + ffmpeg</span>
+      <span id="verChip" class="chip">v3.1.0 • yt-dlp + ffmpeg</span>
     </div>
     <div class="top-actions">
       <div class="theme-seg" role="group" aria-label="Theme">
@@ -333,10 +333,15 @@
       <p id="updateModalLine" class="update-modal-line"></p>
       <pre id="updateNotes" class="update-notes"></pre>
       <p id="updateAssets" class="dim small update-assets hidden"></p>
+      <div id="updateDownloadWrap" class="update-download hidden">
+        <div class="progress-track"><div id="updateDownloadBar" class="progress-fill" style="width:0%"></div></div>
+        <p id="updateDownloadStatus" class="dim small" aria-live="polite"></p>
+      </div>
     </div>
     <div class="modal-foot update-modal-foot">
       <button id="updateLaterBtn" class="btn btn-ghost" type="button">Later</button>
-      <button id="updateOpenBtn" class="btn btn-grad" type="button">Open release page</button>
+      <button id="updateOpenBtn" class="btn btn-ghost" type="button">Open release page</button>
+      <button id="updateInstallBtn" class="btn btn-grad" type="button">Download &amp; install</button>
     </div>
   </div>
 </div>

@@ -1,8 +1,11 @@
 """Offline tests for web_api pure helpers and Api validation/snapshot."""
 
+import json
 import os
+import subprocess
 import time
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -19,6 +22,7 @@ from web_api import (
     _needs_replace,
     _parse_info_output,
     _parse_version_text,
+    _release_from_atom,
     _release_from_json,
     _shortcut_ps,
     _winget_python_ps,
@@ -786,3 +790,423 @@ def test_start_install_skips_winget_when_python_on_path(api, monkeypatch):
 
     # No winget Popen should have been called
     assert not any("winget" in " ".join(str(x) for x in c) for c in popen_calls)
+
+
+# ---------------------------------------------------------------------------
+# Update check: atom fallback, cache, 304 (rate-limit survival)
+# ---------------------------------------------------------------------------
+
+_SAMPLE_ATOM = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from Imran-Ali-101/Youtube-video-Downloader</title>
+  <entry>
+    <title>StreamGet v3.0.0</title>
+    <link rel="alternate" type="text/html" href="https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/v3.0.0"/>
+    <content type="html">&lt;h2&gt;StreamGet v3.0.0&lt;/h2&gt;&lt;p&gt;Cool notes here&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <title>StreamGet v2.0.0</title>
+    <link rel="alternate" type="text/html" href="https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/v2.0.0"/>
+    <content type="html">&lt;h2&gt;StreamGet v2.0.0&lt;/h2&gt;</content>
+  </entry>
+</feed>
+"""
+
+
+def _atom_bytes(version="99.0.0"):
+    return _SAMPLE_ATOM.replace("3.0.0", version).encode("utf-8")
+
+
+def _cached_result_dict():
+    return {
+        "available": True,
+        "checking": False,
+        "current": app_paths.APP_VERSION,
+        "latest": "99.0",
+        "url": "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/latest",
+        "notes": "cached notes",
+        "assets": ["StreamGet.exe"],
+        "error": None,
+        "checked_at": "2020-01-01T00:00:00+00:00",
+        "source": "api",
+    }
+
+
+def test_release_from_atom_sample():
+    rel = _release_from_atom(_SAMPLE_ATOM)
+    assert rel is not None
+    assert rel["version"] == "3.0.0"
+    assert rel["url"] == "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/tag/v3.0.0"
+    assert "Cool notes here" in rel["notes"]
+    assert "StreamGet v3.0.0" in rel["notes"]
+    assert "<h2>" not in rel["notes"]
+    assert "<" not in rel["notes"]
+    assert "&lt;" not in rel["notes"]
+    assert rel["assets"] == []
+    assert _release_from_atom("") is None
+    assert _release_from_atom("not xml at all") is None
+    assert _release_from_atom('<feed xmlns="http://www.w3.org/2005/Atom"></feed>') is None
+
+
+def test_release_from_atom_title_only_version():
+    atom = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+    <title>StreamGet v4.2.1</title>
+    <link rel="alternate" href="https://example.com/release"/>
+    <content type="html">&lt;p&gt;notes without heading version&lt;/p&gt;</content>
+    </entry></feed>"""
+    rel = _release_from_atom(atom)
+    assert rel is not None
+    assert rel["version"] == "4.2.1"
+    assert rel["url"] == "https://example.com/release"
+
+
+def test_friendly_update_error_rate_limit_reset():
+    epoch = 1893456000
+    expected_time = datetime.fromtimestamp(epoch).strftime("%H:%M")
+    err = web_api.urllib.error.HTTPError(
+        "https://api.github.com/", 403, "rate limit",
+        hdrs={"X-RateLimit-Reset": str(epoch)}, fp=None,
+    )
+    msg = web_api._friendly_update_error(err)
+    assert "403" in msg
+    assert "rate limit" in msg
+    assert expected_time in msg
+    err2 = web_api.urllib.error.HTTPError(
+        "https://api.github.com/", 429, "too many", hdrs=None, fp=None
+    )
+    msg2 = web_api._friendly_update_error(err2)
+    assert "429" in msg2
+    assert "in a few minutes" in msg2
+
+
+def test_check_updates_api_403_then_atom_success(api, monkeypatch):
+    seen_urls = []
+
+    def fake_urlopen(req, timeout=None, **kwargs):
+        url = getattr(req, "full_url", str(req))
+        seen_urls.append(url)
+        if "api.github.com" in url:
+            raise web_api.urllib.error.HTTPError(url, 403, "rate limit", hdrs=None, fp=None)
+        return _FakeResp(_atom_bytes("99.0.0"))
+
+    monkeypatch.setattr(web_api.urllib.request, "urlopen", fake_urlopen)
+    result = api.check_updates()
+    assert result["latest"] == "99.0.0"
+    assert result["available"] is True
+    assert result["error"] is None
+    assert result.get("source") == "atom"
+    assert "api.github.com" in seen_urls[0]
+    assert web_api.UPDATE_ATOM in seen_urls[1]
+
+
+def test_check_updates_304_uses_cache(api, monkeypatch):
+    web_api._save_update_cache('"abc123"', _cached_result_dict())
+    captured_headers = []
+
+    def fake_urlopen(req, timeout=None, **kwargs):
+        captured_headers.append(dict(getattr(req, "headers", {}) or {}))
+        url = getattr(req, "full_url", str(req))
+        raise web_api.urllib.error.HTTPError(url, 304, "Not Modified", hdrs=None, fp=None)
+
+    monkeypatch.setattr(web_api.urllib.request, "urlopen", fake_urlopen)
+    result = api.check_updates()
+    assert result.get("source") == "cache"
+    assert result["error"] is None
+    assert result["latest"] == "99.0"
+    assert result["available"] is True
+    assert result["checked_at"] != "2020-01-01T00:00:00+00:00"
+    # If-None-Match was sent with the cached etag
+    flat_values = [v for h in captured_headers for v in h.values()]
+    assert '"abc123"' in flat_values
+
+
+def test_check_updates_cached_when_both_fail(api, monkeypatch):
+    web_api._save_update_cache('"abc123"', _cached_result_dict())
+
+    def fake_urlopen(req, timeout=None, **kwargs):
+        url = getattr(req, "full_url", str(req))
+        raise web_api.urllib.error.HTTPError(url, 403, "rate limit", hdrs=None, fp=None)
+
+    monkeypatch.setattr(web_api.urllib.request, "urlopen", fake_urlopen)
+    result = api.check_updates()
+    assert result.get("source") == "cache"
+    assert result["latest"] == "99.0"
+    assert result["available"] is True
+    assert result["error"] is not None
+    assert "403" in result["error"]
+    assert "rate limit" in result["error"]
+    assert result["error"] != "No internet connection."
+    # Returned dict is a copy: mutating it does not corrupt the cache file.
+    result["latest"] = "mutated"
+    loaded = web_api._load_update_cache()
+    assert loaded is not None
+    assert loaded["result"]["latest"] == "99.0"
+
+
+class _FakeRespWithHeaders(_FakeResp):
+    def __init__(self, payload: bytes, headers=None):
+        super().__init__(payload)
+        self.headers = headers or {}
+
+
+def test_check_updates_api_success_saves_cache(api, monkeypatch):
+    monkeypatch.setattr(
+        web_api.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeRespWithHeaders(_release_json_for("99.0"), headers={"ETag": '"xyz789"'}),
+    )
+    result = api.check_updates()
+    assert result.get("source") == "api"
+    assert result["latest"] == "99.0"
+    loaded = web_api._load_update_cache()
+    assert loaded is not None
+    assert loaded["etag"] == '"xyz789"'
+    assert loaded["result"]["latest"] == "99.0"
+
+
+def test_update_cache_corrupt_is_safe(api, tmp_path):
+    path = web_api._update_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("not json{{{", encoding="utf-8")
+    assert web_api._load_update_cache() is None
+    # Saving still works after corruption.
+    web_api._save_update_cache('"e1"', _cached_result_dict())
+    loaded = web_api._load_update_cache()
+    assert loaded is not None
+    assert loaded["etag"] == '"e1"'
+
+
+# ---------------------------------------------------------------------------
+# In-app update download
+# ---------------------------------------------------------------------------
+
+def test_update_asset_name(api):
+    assert web_api._update_asset_name("win32") == "StreamGet.exe"
+    assert web_api._update_asset_name("win") == "StreamGet.exe"
+    assert web_api._update_asset_name("linux") == "StreamGet_Linux.deb"
+    assert web_api._update_asset_name("linux2") == "StreamGet_Linux.deb"
+    assert web_api._update_asset_name("darwin") is None
+    assert api._update_asset_name("win32") == "StreamGet.exe"
+    assert api._update_asset_name("linux") == "StreamGet_Linux.deb"
+    assert api._update_asset_name("darwin") is None
+    assert Api._update_asset_name("win32") == "StreamGet.exe"
+
+
+class _FakeDownloadResp:
+    def __init__(self, payload: bytes):
+        self._payload = payload
+        self.headers = {"Content-Length": str(len(payload))}
+        self._pos = 0
+
+    def read(self, size=-1):
+        if self._pos >= len(self._payload):
+            return b""
+        if size is None or size < 0:
+            chunk = self._payload[self._pos:]
+            self._pos = len(self._payload)
+            return chunk
+        chunk = self._payload[self._pos:self._pos + size]
+        self._pos += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _wait_for_update_download(api, timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with api._update_download_lock:
+            state = dict(api._update_download)
+        if not state.get("running"):
+            break
+        time.sleep(0.05)
+    with api._update_download_lock:
+        return dict(api._update_download)
+
+
+def test_download_update_refuses_while_running(api):
+    with api._update_download_lock:
+        api._update_download["running"] = True
+    result = api.download_update()
+    assert result == {"error": "An update is already downloading."}
+
+
+def test_download_update_no_package_for_platform(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    result = api.download_update()
+    assert result == {"error": "No update package is available for this platform."}
+
+
+def test_download_update_linux_success(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    payload = b"!<arch>\n" + b"fake deb content " * 10
+    applied = []
+
+    def fake_apply(deb_path):
+        applied.append(str(deb_path))
+        with api._update_download_lock:
+            api._update_download["message"] = (
+                "Installer started. Approve the password prompt, then restart StreamGet."
+            )
+            api._update_download["restart_required"] = True
+
+    monkeypatch.setattr(api, "_apply_linux_update", fake_apply)
+    monkeypatch.setattr(
+        web_api.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeDownloadResp(payload),
+    )
+    result = api.download_update()
+    assert result == {"started": True}
+    final = _wait_for_update_download(api)
+    assert applied, "linux apply should have been called"
+    assert applied[0].endswith("StreamGet_Linux.deb")
+    assert final["done"] is True
+    assert final["running"] is False
+    assert final["percent"] == 100
+    assert final["error"] is None
+    assert final["path"].endswith("StreamGet_Linux.deb")
+    assert Path(final["path"]).exists()
+    assert "Installer started" in final["message"]
+    assert final["restart_required"] is True
+    # get_state exposes a copy of the download state
+    state = api.get_state()
+    assert state["update"]["download"]["path"] == final["path"]
+    assert state["update"]["download"]["done"] is True
+    state["update"]["download"]["running"] = True
+    assert api.get_state()["update"]["download"]["running"] is False
+
+
+def test_download_update_invalid_payload_sets_error(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    payload = b"<html>this is not a deb</html>"
+    applied = []
+    monkeypatch.setattr(api, "_apply_linux_update", lambda p: applied.append(str(p)))
+    monkeypatch.setattr(
+        web_api.urllib.request,
+        "urlopen",
+        lambda *a, **k: _FakeDownloadResp(payload),
+    )
+    result = api.download_update()
+    assert result == {"started": True}
+    final = _wait_for_update_download(api)
+    assert final["done"] is False
+    assert final["running"] is False
+    assert final["error"] is not None
+    assert "not a valid update package" in final["error"]
+    assert applied == []
+    # The invalid package must not linger as if it were valid.
+    updates_dir = app_paths.app_data_dir() / "updates"
+    assert not (updates_dir / "StreamGet_Linux.deb").exists()
+    assert not (updates_dir / "StreamGet_Linux.deb.part").exists()
+
+
+def test_get_state_update_download_defaults(api):
+    state = api.get_state()
+    download = state["update"]["download"]
+    assert download == {
+        "running": False,
+        "percent": None,
+        "message": "",
+        "done": False,
+        "error": None,
+        "path": "",
+        "restart_required": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fetch info: real cause on timeout / playlist fast path
+# ---------------------------------------------------------------------------
+
+class _FakeRunResult:
+    def __init__(self, stdout="", stderr="", returncode=0):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+
+
+_INFO_LINE = "My Title\x1fSome Uploader\x1f65\x1fhttps://example.com/t.jpg\x1f3\n"
+
+
+def test_fetch_info_timeout_surfaces_error_line(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    captured_kwargs = []
+
+    def fake_run(args, **kwargs):
+        captured_kwargs.append(kwargs)
+        raise subprocess.TimeoutExpired(
+            args, 120,
+            output=b"some stdout noise",
+            stderr=b"ERROR: Video unavailable. This video is private.\n",
+        )
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/watch?v=abc123")
+    assert result["error"] is not None
+    assert "ERROR: Video unavailable" in result["error"]
+    assert "timed out after 120s" in result["error"]
+    assert captured_kwargs and captured_kwargs[0].get("timeout") == 120
+    log_lines = api.get_logs(0)["lines"]
+    assert any("ERROR: Video unavailable" in line for line in log_lines)
+
+
+def test_fetch_info_timeout_generic_when_no_error_line(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+
+    def fake_run(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, 120, output="", stderr="")
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/watch?v=abc123")
+    assert result["error"] == "Could not fetch info (timed out). Check the link and your connection."
+
+
+def test_fetch_info_playlist_adds_flat_playlist(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    captured = []
+
+    def fake_run(args, **kwargs):
+        captured.append(list(args))
+        return _FakeRunResult(stdout=_INFO_LINE, stderr="", returncode=0)
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/playlist?list=PLabc123")
+    assert result["error"] is None
+    assert captured
+    assert "--flat-playlist" in captured[0]
+
+
+def test_fetch_info_normal_video_no_flat_playlist(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    captured = []
+
+    def fake_run(args, **kwargs):
+        captured.append(list(args))
+        return _FakeRunResult(stdout=_INFO_LINE, stderr="", returncode=0)
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/watch?v=abc123")
+    assert result["error"] is None
+    assert captured
+    assert "--flat-playlist" not in captured[0]
+
+
+def test_fetch_info_nonzero_logs_tail(api, monkeypatch):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    stderr_text = "\n".join([f"line {i}" for i in range(15)] + ["ERROR: HTTP Error 403: Forbidden"])
+
+    def fake_run(args, **kwargs):
+        return _FakeRunResult(stdout="", stderr=stderr_text, returncode=1)
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+    result = api.fetch_info("https://www.youtube.com/watch?v=abc123")
+    assert result["error"] is not None
+    assert "ERROR: HTTP Error 403" in result["error"]
+    log_lines = api.get_logs(0)["lines"]
+    assert any("ERROR: HTTP Error 403" in line for line in log_lines)
+    assert any("line 14" in line for line in log_lines)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html
 import inspect
 import json
 import os
@@ -23,6 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -142,6 +144,24 @@ def _is_playlist_url(url: str) -> bool:
     return "list=" in (url or "")
 
 
+def _decode_output(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _last_error_warning_line(*texts) -> str:
+    last = ""
+    for text in texts:
+        for line in _decode_output(text).splitlines():
+            cleaned = line.strip()
+            if "ERROR" in cleaned or "WARNING" in cleaned:
+                last = cleaned
+    return last
+
+
 def _safe_int(value) -> int | None:
     if value is None:
         return None
@@ -184,6 +204,8 @@ def _date_label(iso_text: str) -> str:
 UPDATE_REPO = "Imran-Ali-101/Youtube-video-Downloader"
 UPDATE_API = f"https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=10"
 UPDATE_URL = f"https://github.com/{UPDATE_REPO}/releases/latest"
+UPDATE_ATOM = f"https://github.com/{UPDATE_REPO}/releases.atom"
+UPDATE_ASSET_BASE = f"https://github.com/{UPDATE_REPO}/releases/latest/download"
 
 
 def _parse_version_text(text: str) -> tuple[int, ...] | None:
@@ -277,6 +299,267 @@ def _release_from_json(text: str) -> dict | None:
             "url": url,
             "notes": notes,
             "assets": assets,
+        }
+    return None
+
+
+def _release_from_atom(text: str) -> dict | None:
+    """Parse the first entry of the GitHub releases Atom feed.
+
+    Returns the same dict shape as _release_from_json
+    ({version, url, notes, assets}), or None on any parse error.
+    """
+    try:
+        if text is None:
+            return None
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text).decode("utf-8", errors="replace")
+        if not str(text).strip():
+            return None
+        root = ET.fromstring(str(text).encode("utf-8"))
+        ns = "http://www.w3.org/2005/Atom"
+        entries = root.findall(f".//{{{ns}}}entry")
+        if not entries:
+            entries = root.findall(".//entry")
+            ns = ""
+        if not entries:
+            return None
+        entry = entries[0]
+
+        def child_text(tag: str) -> str:
+            el = entry.find(f"{{{ns}}}{tag}") if ns else None
+            if el is None:
+                el = entry.find(tag)
+            if el is None:
+                return ""
+            return "".join(el.itertext())
+
+        title = child_text("title")
+        content = child_text("content")
+        version = None
+        for source in (content, title):
+            if not source:
+                continue
+            m = re.search(r"(?i)StreamGet\s+v?(\d+(?:\.\d+)+)", source)
+            if m:
+                try:
+                    version = ".".join(str(int(p)) for p in m.group(1).split("."))
+                except Exception:
+                    version = None
+                if version:
+                    break
+        if not version:
+            for source in (content, title):
+                parsed = _parse_version_text(source or "")
+                if parsed is not None:
+                    version = ".".join(str(p) for p in parsed)
+                    break
+        if not version:
+            return None
+        links = entry.findall(f"{{{ns}}}link") if ns else entry.findall("link")
+        if not links:
+            links = entry.findall("link")
+        url = ""
+        first_href = ""
+        for link in links:
+            href = link.get("href") or ""
+            if not href:
+                continue
+            if not first_href:
+                first_href = href
+            if link.get("rel") == "alternate":
+                url = href
+                break
+        url = url or first_href or UPDATE_URL
+        # Version above was extracted from the raw content; now strip the
+        # HTML tags/entities so notes render as plain text (e.g. in a <pre>).
+        notes_text = re.sub(r"<[^>]+>", " ", content or "")
+        notes_text = html.unescape(notes_text)
+        notes_text = re.sub(r"<[^>]+>", " ", notes_text)
+        tidy_lines = []
+        for line in notes_text.splitlines():
+            collapsed = re.sub(r"\s+", " ", line).strip()
+            if collapsed:
+                tidy_lines.append(collapsed)
+        notes = "\n".join(tidy_lines)[:2000]
+        return {
+            "version": version,
+            "url": url,
+            "notes": notes,
+            "assets": [],
+        }
+    except Exception:
+        return None
+
+
+def _header_get(headers, name: str):
+    if headers is None:
+        return None
+    for key in (name, name.lower()):
+        try:
+            value = headers.get(key)  # type: ignore[attr-defined]
+        except Exception:
+            value = None
+        if value is not None and value != "":
+            return value
+    try:
+        keys = headers.keys()  # type: ignore[attr-defined]
+    except Exception:
+        keys = []
+    try:
+        for k in list(keys):
+            if str(k).lower() == name.lower():
+                try:
+                    value = headers[k]  # type: ignore[index]
+                except Exception:
+                    continue
+                if value is not None and value != "":
+                    return value
+    except Exception:
+        pass
+    try:
+        return headers[name]  # type: ignore[index]
+    except Exception:
+        return None
+
+
+def _response_etag(resp) -> str | None:
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        try:
+            info = getattr(resp, "info", None)
+            if callable(info):
+                headers = info()
+        except Exception:
+            headers = None
+    etag = _header_get(headers, "ETag")
+    return str(etag) if etag else None
+
+
+_ORIGINAL_APP_DATA_DIR = app_data_dir
+
+
+def _resolve_app_data_dir() -> Path:
+    current = globals().get("app_data_dir")
+    if current is not None and current is not _ORIGINAL_APP_DATA_DIR:
+        return current()
+    mod = sys.modules.get("app_paths")
+    mod_fn = getattr(mod, "app_data_dir", None) if mod is not None else None
+    if mod_fn is not None and mod_fn is not _ORIGINAL_APP_DATA_DIR:
+        return mod_fn()
+    return (current or mod_fn or _ORIGINAL_APP_DATA_DIR)()
+
+
+def _update_cache_path() -> Path:
+    return _resolve_app_data_dir() / "update_cache.json"
+
+
+def _load_update_cache() -> dict | None:
+    try:
+        path = _update_cache_path()
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if not isinstance(data.get("result"), dict):
+            return None
+        etag = data.get("etag")
+        return {
+            "etag": str(etag) if etag else None,
+            "result": data.get("result"),
+            "saved_at": str(data.get("saved_at") or ""),
+        }
+    except Exception:
+        return None
+
+
+def _save_update_cache(etag, result) -> None:
+    try:
+        path = _update_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "etag": str(etag) if etag else None,
+            "result": result if isinstance(result, dict) else dict(result),
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+        }
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _friendly_update_error(exc) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        code = getattr(exc, "code", None)
+        try:
+            code = int(code)  # type: ignore[arg-type]
+        except Exception:
+            pass
+        if code in (403, 429):
+            headers = getattr(exc, "headers", None) or getattr(exc, "hdrs", None)
+            reset = _header_get(headers, "X-RateLimit-Reset")
+            if reset is not None and str(reset).strip() != "":
+                try:
+                    when = datetime.fromtimestamp(float(str(reset).strip())).strftime("%H:%M")
+                    return f"GitHub rate limit reached (HTTP {code}). Try again at {when}."
+                except Exception:
+                    pass
+            return f"GitHub rate limit reached (HTTP {code}). Try again in a few minutes."
+        return f"Update check failed (HTTP {code})."
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, (OSError, TimeoutError)):
+            return "No internet connection."
+        return str(exc)
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return "No internet connection."
+    return str(exc)
+
+
+def _update_asset_name(platform: str | None = None) -> str | None:
+    plat = sys.platform if platform is None else str(platform)
+    if plat.startswith("win"):
+        return "StreamGet.exe"
+    if plat.startswith("linux"):
+        return "StreamGet_Linux.deb"
+    return None
+
+
+def _full_result_from_cached(cached) -> dict | None:
+    if not isinstance(cached, dict):
+        return None
+    if "version" in cached and "latest" not in cached and "available" not in cached:
+        latest = cached.get("version")
+        latest_str = str(latest) if latest else None
+        assets = cached.get("assets")
+        return {
+            "available": bool(latest_str) and _compare_versions(APP_VERSION, latest_str) < 0,
+            "checking": False,
+            "current": APP_VERSION,
+            "latest": latest_str,
+            "url": str(cached.get("url") or UPDATE_URL),
+            "notes": str(cached.get("notes") or ""),
+            "assets": list(assets) if isinstance(assets, list) else [],
+            "error": None,
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    if any(k in cached for k in ("latest", "available", "current", "url", "notes", "assets")):
+        assets = cached.get("assets")
+        latest_value = cached.get("latest") if cached.get("latest") is not None else cached.get("version")
+        if "available" in cached:
+            available_value = bool(cached.get("available", False))
+        else:
+            available_value = bool(latest_value) and _compare_versions(APP_VERSION, str(latest_value)) < 0
+        return {
+            "available": available_value,
+            "checking": False,
+            "current": str(cached.get("current") or APP_VERSION),
+            "latest": latest_value,
+            "url": str(cached.get("url") or UPDATE_URL),
+            "notes": str(cached.get("notes") or ""),
+            "assets": list(assets) if isinstance(assets, list) else [],
+            "error": cached.get("error"),
+            "checked_at": str(cached.get("checked_at") or datetime.now(timezone.utc).isoformat()),
         }
     return None
 
@@ -480,6 +763,16 @@ class Api:
         self._paused = False
         self._stop_all = False
         self._last_update: dict[str, Any] | None = None
+        self._update_download: dict[str, Any] = {
+            "running": False,
+            "percent": None,
+            "message": "",
+            "done": False,
+            "error": None,
+            "path": "",
+            "restart_required": False,
+        }
+        self._update_download_lock = threading.Lock()
 
     def set_window(self, window) -> None:
         self._window = window
@@ -610,7 +903,7 @@ class Api:
                 copied.setdefault("thumb_path", "")
                 clean_history.append(copied)
         snapshot["history"] = clean_history
-        snapshot["update"] = self._last_update or {
+        snapshot["update"] = dict(self._last_update) if self._last_update else {
             "available": False,
             "checking": False,
             "current": APP_VERSION,
@@ -619,6 +912,21 @@ class Api:
             "notes": "",
             "error": None,
         }
+        download_state = getattr(self, "_update_download", None) or {
+            "running": False,
+            "percent": None,
+            "message": "",
+            "done": False,
+            "error": None,
+            "path": "",
+            "restart_required": False,
+        }
+        download_lock = getattr(self, "_update_download_lock", None)
+        if download_lock is not None:
+            with download_lock:
+                snapshot["update"]["download"] = dict(download_state)
+        else:
+            snapshot["update"]["download"] = dict(download_state)
         try:
             snapshot["install_info"] = self.install_info()
         except Exception:
@@ -649,17 +957,38 @@ class Api:
                 **empty,
                 "error": "yt-dlp is not installed yet. Open Settings & Paths to install tools.",
             }
-        args = [*cmd, "--skip-download", "--no-warnings", "--print", _INFO_TEMPLATE, "--", clean_url]
+        args = [*cmd, "--skip-download", "--no-warnings", "--print", _INFO_TEMPLATE]
+        if _is_playlist_url(clean_url):
+            args.append("--flat-playlist")
+        args += ["--", clean_url]
+
+        def _log_tail(*outs) -> None:
+            for out in outs:
+                text_out = _decode_output(out)
+                for line in text_out.splitlines()[-10:]:
+                    stripped = line.strip()
+                    if stripped:
+                        self._log(stripped)
+
         try:
             result = subprocess.run(
                 args,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=120,
                 **subprocess_no_window(),
             )
-        except subprocess.TimeoutExpired:
-            message = "Could not fetch info (timed out). Check the link and your connection."
+        except subprocess.TimeoutExpired as exc:
+            stderr_text = _decode_output(getattr(exc, "stderr", None))
+            stdout_text = _decode_output(
+                getattr(exc, "stdout", None) or getattr(exc, "output", None)
+            )
+            error_line = _last_error_warning_line(stderr_text, stdout_text)
+            _log_tail(stderr_text, stdout_text)
+            if error_line:
+                message = f"Could not fetch info (timed out after 120s): {error_line}"
+            else:
+                message = "Could not fetch info (timed out). Check the link and your connection."
             self._log(f"Fetch info failed: {message}")
             return {**empty, "error": message}
         except Exception as exc:
@@ -667,7 +996,7 @@ class Api:
             self._log(f"Fetch info failed: {message}")
             return {**empty, "error": message}
 
-        parsed = _parse_info_output(result.stdout or "")
+        parsed = _parse_info_output(_decode_output(getattr(result, "stdout", "")))
         if parsed is not None:
             count = parsed.get("count")
             return {
@@ -680,12 +1009,10 @@ class Api:
                 "error": None,
             }
 
-        error_line = ""
-        for source in ((result.stderr or ""), (result.stdout or "")):
-            for line in source.splitlines():
-                cleaned = line.strip()
-                if "ERROR" in cleaned or "WARNING" in cleaned:
-                    error_line = cleaned
+        error_line = _last_error_warning_line(
+            getattr(result, "stderr", ""), getattr(result, "stdout", "")
+        )
+        _log_tail(getattr(result, "stderr", ""), getattr(result, "stdout", ""))
         message = error_line or "Could not fetch info for that link."
         self._log(f"Fetch info failed: {message}")
         return {**empty, "error": message}
@@ -1692,22 +2019,75 @@ class Api:
     # ------------------------------------------------------------------
     def check_updates(self) -> dict:
         checked_at = datetime.now(timezone.utc).isoformat()
+        cache = _load_update_cache()
+        cached_etag = cache.get("etag") if cache else None
+        cached_result = cache.get("result") if cache else None
         headers = {"User-Agent": f"StreamGet/{APP_VERSION}"}
+        if cached_etag:
+            headers["If-None-Match"] = str(cached_etag)
         req = urllib.request.Request(UPDATE_API, headers=headers)
+        etag = None
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
+                etag = _response_etag(resp)
                 raw = resp.read()
-            text = raw.decode("utf-8", errors="replace")
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-            err = str(exc)
-            if isinstance(exc, urllib.error.HTTPError):
-                err = str(exc)
-            elif isinstance(exc, urllib.error.URLError):
-                reason = getattr(exc, "reason", None)
-                if isinstance(reason, (OSError, TimeoutError)):
-                    err = "No internet connection."
-            elif isinstance(exc, (TimeoutError, ConnectionError, OSError)):
-                err = "No internet connection."
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and getattr(exc, "code", None) in (304, "304"):
+                cached_full = _full_result_from_cached(cached_result)
+                if cached_full is not None:
+                    result = {
+                        **cached_full,
+                        "error": None,
+                        "checked_at": datetime.now(timezone.utc).isoformat(),
+                        "source": "cache",
+                    }
+                    self._last_update = result
+                    return result
+            atom_rel = None
+            try:
+                atom_req = urllib.request.Request(
+                    UPDATE_ATOM, headers={"User-Agent": f"StreamGet/{APP_VERSION}"}
+                )
+                with urllib.request.urlopen(atom_req, timeout=10) as atom_resp:
+                    atom_raw = atom_resp.read()
+                atom_text = (
+                    atom_raw.decode("utf-8", errors="replace")
+                    if isinstance(atom_raw, (bytes, bytearray))
+                    else str(atom_raw)
+                )
+                atom_rel = _release_from_atom(atom_text)
+            except Exception:
+                atom_rel = None
+            if atom_rel is not None:
+                latest = atom_rel.get("version")
+                available = bool(latest) and _compare_versions(APP_VERSION, latest) < 0
+                result = {
+                    "available": available,
+                    "checking": False,
+                    "current": APP_VERSION,
+                    "latest": latest,
+                    "url": atom_rel.get("url") or UPDATE_URL,
+                    "notes": atom_rel.get("notes") or "",
+                    "assets": atom_rel.get("assets") or [],
+                    "error": None,
+                    "checked_at": checked_at,
+                    "source": "atom",
+                }
+                _save_update_cache(cached_etag, result)
+                self._last_update = result
+                return result
+            err = _friendly_update_error(exc)
+            cached_full = _full_result_from_cached(cached_result)
+            if cached_full is not None:
+                result = {
+                    **cached_full,
+                    "error": err,
+                    "checked_at": checked_at,
+                    "source": "cache",
+                }
+                self._last_update = result
+                return result
             result = {
                 "available": False,
                 "checking": False,
@@ -1734,7 +2114,9 @@ class Api:
                 "assets": [],
                 "error": None,
                 "checked_at": checked_at,
+                "source": "api",
             }
+            _save_update_cache(etag, result)
             self._last_update = result
             return result
 
@@ -1750,9 +2132,251 @@ class Api:
             "assets": rel.get("assets") or [],
             "error": None,
             "checked_at": checked_at,
+            "source": "api",
         }
+        _save_update_cache(etag, result)
         self._last_update = result
         return result
+
+    @staticmethod
+    def _update_asset_name(platform: str | None = None) -> str | None:
+        return _update_asset_name(platform)
+
+    def download_update(self) -> dict:
+        if not hasattr(self, "_update_download") or not hasattr(self, "_update_download_lock"):
+            self._update_download = {
+                "running": False,
+                "percent": None,
+                "message": "",
+                "done": False,
+                "error": None,
+                "path": "",
+                "restart_required": False,
+            }
+            self._update_download_lock = threading.Lock()
+        with self._update_download_lock:
+            if self._update_download.get("running"):
+                return {"error": "An update is already downloading."}
+        asset = self._update_asset_name()
+        if asset is None:
+            return {"error": "No update package is available for this platform."}
+        with self._update_download_lock:
+            if self._update_download.get("running"):
+                return {"error": "An update is already downloading."}
+            self._update_download = {
+                "running": True,
+                "percent": 0,
+                "message": f"Downloading {asset}…",
+                "done": False,
+                "error": None,
+                "path": "",
+                "restart_required": False,
+            }
+        threading.Thread(target=self._update_download_worker, args=(asset,), daemon=True).start()
+        return {"started": True}
+
+    def _update_download_worker(self, asset: str) -> None:
+        part_path = None
+        final_path = None
+        try:
+            updates_dir = _resolve_app_data_dir() / "updates"
+            updates_dir.mkdir(parents=True, exist_ok=True)
+            final_path = updates_dir / asset
+            part_path = updates_dir / (asset + ".part")
+            url = UPDATE_ASSET_BASE + "/" + asset
+            req = urllib.request.Request(
+                url, headers={"User-Agent": f"StreamGet/{APP_VERSION}"}
+            )
+            total = 0
+            total_len = None
+            last_percent = None
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                headers = getattr(resp, "headers", None)
+                length = _header_get(headers, "Content-Length")
+                try:
+                    total_len = int(length) if length is not None and str(length).strip() != "" else None
+                except Exception:
+                    total_len = None
+                with open(part_path, "wb") as out:
+                    while True:
+                        try:
+                            chunk = resp.read(64 * 1024)
+                        except TypeError:
+                            chunk = resp.read()
+                        if not chunk:
+                            break
+                        if isinstance(chunk, str):
+                            chunk = chunk.encode("utf-8", errors="replace")
+                        out.write(chunk)
+                        total += len(chunk)
+                        if total_len:
+                            percent = int(total * 100 / total_len)
+                            if percent > 100:
+                                percent = 100
+                            if percent < 0:
+                                percent = 0
+                            if percent != last_percent:
+                                last_percent = percent
+                                with self._update_download_lock:
+                                    self._update_download["percent"] = percent
+                                    self._update_download["message"] = (
+                                        f"Downloading {asset}… {percent}%"
+                                    )
+                        elif last_percent is None:
+                            last_percent = -1
+                            with self._update_download_lock:
+                                self._update_download["message"] = f"Downloading {asset}…"
+            os.replace(part_path, final_path)
+            asset_lower = asset.lower()
+            expected_magic = None
+            if asset_lower.endswith(".exe"):
+                expected_magic = b"MZ"
+            elif asset_lower.endswith(".deb"):
+                expected_magic = b"!<arch>"
+            if expected_magic is not None:
+                with open(final_path, "rb") as vf:
+                    magic = vf.read(8)
+                if not magic.startswith(expected_magic):
+                    try:
+                        final_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    raise ValueError("Downloaded file is not a valid update package.")
+            if asset_lower.endswith(".exe"):
+                self._apply_windows_update(final_path)
+            elif asset_lower.endswith(".deb"):
+                self._apply_linux_update(final_path)
+            elif sys.platform.startswith("win"):
+                self._apply_windows_update(final_path)
+            elif sys.platform.startswith("linux"):
+                self._apply_linux_update(final_path)
+            else:
+                raise RuntimeError("In-app update is not available on this platform.")
+            with self._update_download_lock:
+                current_message = str(self._update_download.get("message") or "")
+                if current_message.startswith("Downloading"):
+                    self._update_download["message"] = f"Downloaded to {final_path}"
+                self._update_download["done"] = True
+                self._update_download["running"] = False
+                self._update_download["percent"] = 100
+                self._update_download["error"] = None
+                self._update_download["path"] = str(final_path)
+        except Exception as exc:
+            try:
+                if part_path is not None and part_path.exists():
+                    part_path.unlink()
+            except Exception:
+                pass
+            with self._update_download_lock:
+                self._update_download["error"] = str(exc) or "Update download failed."
+                self._update_download["running"] = False
+                self._update_download["done"] = False
+
+    def _apply_windows_update(self, new_exe) -> None:
+        new_exe_path = Path(new_exe)
+        if not (sys.platform.startswith("win") and getattr(sys, "frozen", False)):
+            with self._update_download_lock:
+                self._update_download["message"] = (
+                    f"Downloaded to {new_exe_path}. "
+                    "In-app install needs the packaged Windows build."
+                )
+                self._update_download["restart_required"] = False
+            return
+        try:
+            installed = _installed_exe()
+            target = installed if installed.exists() else Path(sys.executable)
+        except Exception:
+            target = Path(sys.executable)
+        script_path = new_exe_path.parent / "apply_update.ps1"
+        try:
+            script_path.parent.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        pid = os.getpid()
+        script = "\n".join(
+            [
+                f"Wait-Process -Id {pid} -ErrorAction SilentlyContinue",
+                "$ok = $false",
+                "for ($i = 1; $i -le 30; $i++) {",
+                "  try {",
+                f'    Copy-Item -Force -LiteralPath "{new_exe_path}" -Destination "{target}" -ErrorAction Stop',
+                "    $ok = $true",
+                "    break",
+                "  } catch {",
+                "    Start-Sleep -Milliseconds 500",
+                "  }",
+                "}",
+                f'Start-Process -FilePath "{target}"',
+                "",
+            ]
+        )
+        script_path.write_text(script, encoding="utf-8")
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
+        )
+        subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                str(script_path),
+            ],
+            creationflags=creationflags,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with self._update_download_lock:
+            self._update_download["message"] = "Update installed. Restarting…"
+            self._update_download["restart_required"] = False
+        window = getattr(self, "_window", None)
+        if window is not None:
+            try:
+                threading.Timer(0.8, window.destroy).start()
+            except Exception:
+                pass
+
+    def _apply_linux_update(self, deb_path) -> None:
+        deb_path_obj = Path(deb_path)
+        try:
+            installed_system = Path("/usr/share/streamget").exists()
+        except Exception:
+            installed_system = False
+        try:
+            streamget_cmd = shutil.which("streamget")
+        except Exception:
+            streamget_cmd = None
+        try:
+            pkexec = shutil.which("pkexec")
+        except Exception:
+            pkexec = None
+        try:
+            apt_get = shutil.which("apt-get")
+        except Exception:
+            apt_get = None
+        if (installed_system or streamget_cmd) and pkexec and apt_get:
+            subprocess.Popen(
+                [pkexec, apt_get, "install", "-y", str(deb_path_obj)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            with self._update_download_lock:
+                self._update_download["message"] = (
+                    "Installer started. Approve the password prompt, then restart StreamGet."
+                )
+                self._update_download["restart_required"] = True
+        else:
+            with self._update_download_lock:
+                self._update_download["message"] = (
+                    f"Downloaded to {deb_path_obj}. Install it with: sudo apt install {deb_path_obj}"
+                )
+                self._update_download["restart_required"] = True
 
     def open_url(self, url: str) -> dict:
         clean = str(url or "").strip()

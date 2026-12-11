@@ -11,6 +11,7 @@ StreamGet is a small desktop app for downloading videos and playlists from YouTu
 - History with thumbnails and open-file/open-folder actions
 - Pause and resume, Pause All and Cancel All for the active download
 - First-run setup that installs yt-dlp, ffmpeg, and the pywebview interface libraries (yt-dlp/ffmpeg about 60 MB, no administrator rights needed)
+- From the Updates panel the app can download and install the new release; the Windows portable build replaces itself and restarts, the Linux build installs the .deb through the system package manager
 
 The release packages are thin: they do not bundle yt-dlp, ffmpeg, or the pywebview libraries. First launch installs portable copies into your user folder, or StreamGet uses tools already on your PATH.
 
@@ -26,6 +27,7 @@ Get the latest build from [GitHub Releases](https://github.com/Imran-Ali-101/You
   ```
 
   StreamGet then appears in your app menu, and the `.deb` also creates a Desktop shortcut for the installing user.
+If GitHub rate-limits the release check, the app falls back to the releases feed.
 
 ## First run
 

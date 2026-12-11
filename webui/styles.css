@@ -527,6 +527,14 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
 }
 .update-assets { margin: 10px 0 0; }
 .update-modal-foot { gap: 10px; }
+.update-download { margin-top: 14px; }
+.update-download .progress-track { background: var(--track); } /* reuses .progress-track / .progress-fill */
+.update-download .progress-fill.indeterminate {
+  width: 100% !important;
+  animation: welcome-slide 1.2s ease-in-out infinite;
+}
+.update-download p { margin: 8px 0 0; min-height: 16px; }
+.update-download .err { color: var(--danger); }
 
 /* ---------- Welcome (first-run onboarding) modal ---------- */
 .welcome-modal { width: min(560px, 92vw); }

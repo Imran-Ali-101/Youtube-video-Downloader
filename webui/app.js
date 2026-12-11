@@ -40,6 +40,9 @@ let updateCheckDone = false;
 let bootUpdateChecked = false;
 let updateOverride = null;
 let updateOpen = false;
+/* Bridges clicking "Download & install" and the first snapshot that reports
+   download progress — never carries percent/progress state itself. */
+let updateInstallStarting = false;
 let uninstallArmed = false;
 let uninstallTimer = null;
 let consoleOffset = 0;
@@ -66,7 +69,7 @@ function api() {
 
 function demoSnapshot() {
   return {
-    app_version: "2.2.0",
+    app_version: "3.0.0",
     config: {
       quality: "1080",
       container: "mp4",
@@ -140,7 +143,7 @@ function demoSnapshot() {
       "Found Python 3.12 [Python.Python.3.12] Version 3.12.8",
       "Downloading https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe ...",
     ],
-    update: { available: true, checking: false, current: "2.2.0", latest: "2.3.0", url: "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest", notes: "## StreamGet v2.3.0\n- Added update checker\n- Install to Windows apps list", assets: ["StreamGet.exe", "StreamGet_Linux.deb"], error: null },
+    update: { available: true, checking: false, current: "3.0.0", latest: "3.1.0", url: "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest", notes: "## StreamGet v3.1.0\n- Added update checker\n- Install to Windows apps list", assets: ["StreamGet.exe", "StreamGet_Linux.deb"], error: null, download: { running: false, percent: null, message: "", done: false, error: null, path: "", restart_required: false } },
     install_info: { platform: "win32", installed: true, can_install: true, location: "C:\\Users\\Demo\\AppData\\Local\\Programs\\StreamGet", running_from: "C:\\Users\\Demo\\Downloads\\StreamGet.exe" },
     webview2: null,
     counts: { active: 2, completed: 1, failed: 0, queued: 1 },
@@ -604,17 +607,34 @@ function toastUpdateError(error) {
   }
 }
 
+/* snapshot.update.download progress block. Always present on the current
+   backend; older builds omit it and any field may be null. */
+function normalizeUpdateDownload(d) {
+  const src = d && typeof d === "object" ? d : {};
+  const pct = typeof src.percent === "number" && isFinite(src.percent) ? src.percent : null;
+  return {
+    running: Boolean(src.running),
+    percent: pct,
+    message: String(src.message == null ? "" : src.message),
+    done: Boolean(src.done),
+    error: src.error || null,
+    path: String(src.path == null ? "" : src.path),
+    restart_required: Boolean(src.restart_required),
+  };
+}
+
 function normalizeUpdate(u, snap) {
   u = u || {};
   return {
     available: Boolean(u.available),
     checking: Boolean(u.checking),
-    current: u.current || (snap && snap.app_version) || "2.2.0",
+    current: u.current || (snap && snap.app_version) || "3.1.0",
     latest: u.latest || null,
     url: u.url || DEFAULT_UPDATE_URL,
     notes: u.notes || "",
     assets: Array.isArray(u.assets) ? u.assets : [],
     error: u.error || null,
+    download: normalizeUpdateDownload(u.download),
   };
 }
 
@@ -623,11 +643,52 @@ function currentUpdate(snap) {
     ? normalizeUpdate(updateOverride, snap)
     : normalizeUpdate((snap && snap.update) || {}, snap);
   base.checking = base.checking || updateChecking;
+  /* Download progress always comes from snapshot.update.download (the
+     check_updates payload doesn't carry it and would mask live state). */
+  if (snap && snap.update && snap.update.download !== undefined) {
+    base.download = normalizeUpdateDownload(snap.update.download);
+  }
   return base;
+}
+
+/* In-modal download progress: rendered straight from snapshot state on every
+   render pass (the real app polls every 300 ms), so nothing is tracked here
+   beyond updateInstallStarting, which only bridges the click → first snapshot
+   gap with a "Starting download..." status. */
+function renderUpdateDownload(u) {
+  const wrap = $("updateDownloadWrap");
+  if (!wrap) return;
+  const d = (u && u.download) || normalizeUpdateDownload(null);
+  if (d.running || d.done || d.error) updateInstallStarting = false;
+  const starting = updateInstallStarting && !d.running && !d.done && !d.error;
+  const active = Boolean(d.running || d.done || d.error);
+  wrap.classList.toggle("hidden", !active && !updateInstallStarting);
+
+  const bar = $("updateDownloadBar");
+  if (d.running && d.percent == null) {
+    /* No byte total yet: mark indeterminate (the scoped rule in styles.css
+       slides it) and let the status line carry the message. */
+    bar.classList.add("indeterminate");
+    bar.style.width = "0%";
+  } else {
+    bar.classList.remove("indeterminate");
+    bar.style.width = d.percent == null ? "0%" : `${Math.max(0, Math.min(100, d.percent))}%`;
+  }
+
+  const status = $("updateDownloadStatus");
+  const text = d.error ? String(d.error) : starting ? "Starting download..." : d.message || "";
+  status.textContent = text;
+  status.className = "dim small" + (d.error ? " err" : "");
+
+  /* Enabled again only for a retry: an error (or nothing started yet). */
+  $("updateInstallBtn").disabled = Boolean(
+    d.running || updateInstallStarting || (d.done && !d.error)
+  );
 }
 
 function renderUpdates(snap) {
   const u = currentUpdate(snap);
+  if (updateOpen) renderUpdateDownload(u);
   if (!sigChanged("updates", { u, done: updateCheckDone })) return;
   $("updateCurrent").textContent = `Current version: v${u.current}`;
   const checkBtn = $("sideCheckUpdatesBtn");
@@ -1140,10 +1201,12 @@ function openUpdateModal(uOpt) {
   }
   $("updateModal").classList.remove("hidden");
   updateOpen = true;
+  renderUpdateDownload(currentUpdate(snapshot));
 }
 
 function closeUpdateModal() {
   updateOpen = false;
+  updateInstallStarting = false;
   $("updateModal").classList.add("hidden");
 }
 
@@ -1172,6 +1235,32 @@ async function openReleasePage(url) {
     showToast(String(e && e.message ? e.message : e), true);
     return null;
   }
+}
+
+/* Start the in-app download: snapshot.update.download drives all progress
+   rendering from here on (see renderUpdateDownload). */
+async function doInstallUpdate() {
+  const a = api();
+  if (demo || !a || typeof a.download_update !== "function") {
+    showToast("Demo mode - updates cannot be installed here.");
+    return;
+  }
+  const d = currentUpdate(snapshot).download;
+  if (updateInstallStarting || (d && d.running)) return;
+  try {
+    const res = await a.download_update();
+    if (res && res.error) {
+      showToast(String(res.error), true);
+      return;
+    }
+  } catch (e) {
+    showToast(String(e && e.message ? e.message : e), true);
+    return;
+  }
+  /* Accepted: show "Starting download..." right away; the next snapshot
+     (polls every 300 ms) takes over with the real state. */
+  updateInstallStarting = true;
+  renderUpdateDownload(currentUpdate(snapshot));
 }
 
 async function doCheckUpdates() {
@@ -1540,6 +1629,7 @@ function bindControls() {
     await openReleasePage();
     closeUpdateModal();
   });
+  $("updateInstallBtn").addEventListener("click", doInstallUpdate);
   $("updateModal").addEventListener("click", (e) => {
     if (e.target === $("updateModal")) closeUpdateModal();
   });
