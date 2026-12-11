@@ -1,2 +1,0 @@
-app_paths.py: APP_VERSION = "3.1.1"
-webui/index.html: <span id="verChip" class="chip">v3.1.1 • yt-dlp + ffmpeg</span>
