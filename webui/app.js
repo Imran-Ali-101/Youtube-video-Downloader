@@ -686,6 +686,7 @@ function renderAdvanced(snap) {
   if (!sigChanged("advanced", { ic, plat, busy: advancedBusy })) return;
   const running = ic.running || advancedBusy;
   $("repairToolsBtn").disabled = running;
+  $("updateYtdlpBtn").disabled = running;
   $("installPythonBtn").disabled = running;
   let pillState = "idle";
   if (ic.error) pillState = "error";
@@ -1854,6 +1855,7 @@ function bindControls() {
   $("welcomeCancelBtn").addEventListener("click", cancelWelcomeInstall);
   $("uninstallAppBtn").addEventListener("click", doUninstallApp);
   $("repairToolsBtn").addEventListener("click", () => startAdvancedAction("repair_tools"));
+  $("updateYtdlpBtn").addEventListener("click", () => startAdvancedAction("update_ytdlp"));
   $("installPythonBtn").addEventListener("click", () => startAdvancedAction("install_python"));
   $("openPowershellBtn").addEventListener("click", () => startAdvancedAction("open_powershell"));
   $("clearConsoleBtn").addEventListener("click", clearInstallConsole);

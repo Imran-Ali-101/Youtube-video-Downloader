@@ -1420,8 +1420,10 @@ def test_linux_update_exit_zero(api, monkeypatch):
     assert final["restart_required"] is True
     assert final["path"].endswith("StreamGet_Linux.deb")
     assert proc.wait_calls == [600]
-    assert popen_calls[0][0][:4] == ["/usr/bin/pkexec", "/usr/bin/apt-get", "install", "-y"]
-    assert popen_calls[0][0][4].endswith("StreamGet_Linux.deb")
+    pkexec_calls = [c for c, _kw in popen_calls if c[:2] == ["/usr/bin/pkexec", "/usr/bin/apt-get"]]
+    assert pkexec_calls
+    assert pkexec_calls[0][:4] == ["/usr/bin/pkexec", "/usr/bin/apt-get", "install", "-y"]
+    assert pkexec_calls[0][4].endswith("StreamGet_Linux.deb")
 
 
 def test_linux_update_exit_nonzero(api, monkeypatch):
@@ -1781,3 +1783,94 @@ def test_download_update_thread_start_failure_resets_state(api, monkeypatch):
     assert state["running"] is False
     assert state["done"] is False
     assert "cannot start thread" in str(state["error"])
+
+
+# ---------------------------------------------------------------------------
+# Explicit yt-dlp update (never skipped based on the installed version)
+# ---------------------------------------------------------------------------
+
+def _poll_console_done(api, timeout=5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        state = api.get_state()["install_console"]
+        if state.get("done") and not state.get("running"):
+            return state
+        time.sleep(0.05)
+    return api.get_state()["install_console"]
+
+
+def test_update_ytdlp_installs_even_when_present_unlike_repair(api, monkeypatch):
+    from types import SimpleNamespace
+
+    install_calls = []
+
+    def fake_install_ytdlp(cb, cancel):
+        install_calls.append((cb, cancel))
+        cb(None, "Downloading yt-dlp...")
+        cb(50, "Installing yt-dlp...")
+        return Path("yt-dlp")
+
+    # yt-dlp already exists and reports a version: repair_tools() skips it,
+    # but update_ytdlp() must reinstall unconditionally.
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
+    monkeypatch.setattr(web_api.deps, "install_ytdlp", fake_install_ytdlp)
+    monkeypatch.setattr(web_api.deps, "ytdlp_command", lambda: ["yt-dlp"])
+
+    version_calls = []
+
+    def fake_run(args, **kwargs):
+        version_calls.append((list(args), kwargs))
+        return SimpleNamespace(stdout="2026.12.06\n", stderr="", returncode=0)
+
+    monkeypatch.setattr(web_api.subprocess, "run", fake_run)
+
+    # Contrast: repair skips the (present, versioned) yt-dlp entirely.
+    assert api.repair_tools() == {"started": True}
+    repair_state = _poll_console_done(api)
+    assert repair_state["done"] is True
+    assert install_calls == []
+
+    assert api.update_ytdlp() == {"started": True}
+    state = _poll_console_done(api)
+    assert len(install_calls) == 1
+    assert state["running"] is False
+    assert state["done"] is True
+    assert state["error"] is None
+    assert state["command"] == "yt-dlp updated: 2026.12.06"
+    console_lines = api.get_install_console(0)["lines"]
+    assert "yt-dlp updated: 2026.12.06" in console_lines
+    assert any("Downloading yt-dlp..." in line for line in console_lines)
+    # Freshly installed binary was version-checked with a bounded timeout.
+    assert version_calls
+    assert version_calls[0][0][-1] == "--version"
+    assert version_calls[0][1].get("timeout")
+
+
+def test_update_ytdlp_refuses_while_console_running(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        web_api.deps, "install_ytdlp", lambda cb, cancel: calls.append((cb, cancel))
+    )
+    with api._console_lock:
+        api._console_state = {
+            "running": True,
+            "command": "Repairing tools...",
+            "done": False,
+            "error": None,
+        }
+    result = api.update_ytdlp()
+    assert result == {"error": "Another install is already running."}
+    assert calls == []
+
+
+def test_update_ytdlp_failure_sets_console_error(api, monkeypatch):
+    def fake_install_ytdlp(cb, cancel):
+        raise RuntimeError("network gone")
+
+    monkeypatch.setattr(web_api.deps, "install_ytdlp", fake_install_ytdlp)
+    assert api.update_ytdlp() == {"started": True}
+    state = _poll_console_done(api)
+    assert state["running"] is False
+    assert state["done"] is True
+    assert state["error"] == "network gone"
+    assert "network gone" in api.get_install_console(0)["lines"]

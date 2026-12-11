@@ -727,6 +727,57 @@ class TestEngineFixes:
         assert env.get("PYTHONUNBUFFERED") == "1"
 
 
+    def test_403_error_gets_hint_once_and_dedups(self, tmp_path: Path):
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        wrapper = tmp_path / "wrapper_403.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import sys\n"
+            "print('ERROR: HTTP Error 403: Forbidden', flush=True)\n"
+            "print('ERROR: HTTP Error 403: Forbidden', flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        hint = "update yt-dlp in Settings & Paths (YouTube changed; older yt-dlp gets HTTP 403)"
+        assert result.failed == 1
+        assert len(result.errors) == 1
+        assert "HTTP Error 403: Forbidden" in result.errors[0]
+        assert result.errors[0].count(hint) == 1
+        err_events = [e for e in events if e.type == "error" and "403" in e.message]
+        # duplicate input collapses to one stored/emitted error
+        assert len(err_events) == 1
+        assert err_events[0].message.count(hint) == 1
+
+    def test_normal_error_unchanged(self, tmp_path: Path):
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        wrapper = tmp_path / "wrapper_plain_err.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import sys\n"
+            "print('ERROR: some other failure', flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+        assert result.errors[-1] == "ERROR: some other failure"
+        assert "Hint:" not in result.errors[-1]
+
+    def test_403_hint_not_doubled_when_present(self):
+        from engine import _with_tool_hint
+        msg = "ERROR: HTTP Error 403: Forbidden - Hint: update yt-dlp in Settings & Paths (YouTube changed; older yt-dlp gets HTTP 403)."
+        assert _with_tool_hint(msg) == msg
+
+
 class TestBuildCommandFlags:
     def test_embed_and_no_playlist_flags(self, tmp_path: Path):
         req = DownloadRequest(

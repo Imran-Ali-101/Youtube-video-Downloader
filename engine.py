@@ -29,6 +29,20 @@ _MERGER_RE = re.compile(r'^\[Merger\]\s+Merging formats into\s+"(?P<path>.+)"\s*
 _FILE_MARKER = "STREAMGET_FILE:"
 MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".flac", ".opus", ".avi", ".wmv", ".ts"}
 _COMPONENT_RE = re.compile(r"\.f\d{3,4}\.")
+_YTDLP_403_HINT = " - Hint: update yt-dlp in Settings & Paths (YouTube changed; older yt-dlp gets HTTP 403)."
+_YTDLP_403_MARKERS = ("http error 403", "forbidden", "unable to download video data")
+
+
+def _with_tool_hint(msg: str) -> str:
+    text = (msg or "").strip()
+    if not text:
+        return text
+    lower = text.lower()
+    if "update yt-dlp" in lower:
+        return text
+    if any(marker in lower for marker in _YTDLP_403_MARKERS):
+        return text + _YTDLP_403_HINT
+    return text
 
 
 def _strip_ansi(text: str) -> str:
@@ -488,16 +502,18 @@ class DownloaderEngine:
             self._active_pause_event = pause_ev
             self._active_cancel_event = cancel_event
 
-        def add_error(msg: str) -> None:
+        def add_error(msg: str) -> bool:
             nonlocal failed, last_error
-            msg = (msg or "").strip()
+            msg = _with_tool_hint((msg or "").strip())
             if not msg:
-                return
+                return False
             # dedup consecutive identical errors
-            if not errors or errors[-1] != msg:
+            is_new = not errors or errors[-1] != msg
+            if is_new:
                 errors.append(msg)
                 failed += 1
             last_error = msg
+            return is_new
 
         def sync_succeeded() -> None:
             nonlocal succeeded
@@ -522,9 +538,10 @@ class DownloaderEngine:
         except Exception as e:
             msg = str(e)
             add_error(msg)
+            emsg = errors[-1] if errors else msg
             res = make_result(None)
-            self._emit(Event(type="error", message=msg))
-            self._emit(Event(type="finished", message=msg))
+            self._emit(Event(type="error", message=emsg))
+            self._emit(Event(type="finished", message=emsg))
             with self._lock:
                 self._active_pause_event = None
                 self._active_cancel_event = None
@@ -579,15 +596,16 @@ class DownloaderEngine:
                             # Same file reported again (duplicate marker). Don't double-count,
                             # but surface it so callers don't silently miss an item.
                             msg = f"Reported file could not be uniquely attributed (already counted): {path_str}"
-                            add_error(msg)
-                            self._emit(Event(type="error", message=msg))
+                            if add_error(msg):
+                                self._emit(Event(type="error", message=errors[-1]))
                     else:
                         unresolved_markers.append(path_str)
                     return
 
                 if parsed.type == "error":
-                    add_error(parsed.message)
-                    self._emit(parsed)
+                    if add_error(parsed.message):
+                        # emit the hint-enriched message so UI/logs match stored errors
+                        self._emit(Event(type="error", message=errors[-1]))
                     return
 
                 self._emit(parsed)
@@ -655,9 +673,10 @@ class DownloaderEngine:
                 except Exception as e:
                     msg = f"Failed to start downloader: {e}"
                     add_error(msg)
+                    emsg = errors[-1] if errors else msg
                     res = make_result(None)
-                    self._emit(Event(type="error", message=msg))
-                    self._emit(Event(type="finished", message=msg))
+                    self._emit(Event(type="error", message=emsg))
+                    self._emit(Event(type="finished", message=emsg))
                     cleanup_active()
                     return res
 
@@ -735,7 +754,7 @@ class DownloaderEngine:
                     if proc.poll() is None:
                         add_error("Failed to pause cleanly: downloader process is still running")
                         res = make_result(proc.poll())
-                        self._emit(Event(type="error", message="Failed to pause cleanly: downloader process is still running"))
+                        self._emit(Event(type="error", message=errors[-1] if errors else "Failed to pause cleanly: downloader process is still running"))
                         self._emit(Event(type="finished", message="Failed to pause cleanly: downloader process is still running"))
                         cleanup_active()
                         return res
@@ -788,7 +807,7 @@ class DownloaderEngine:
                 self._emit(Event(type="error", message=msg))
             else:
                 add_error(f"Reported file missing: {marker}")
-                self._emit(Event(type="error", message=f"Reported file missing: {marker}"))
+                self._emit(Event(type="error", message=errors[-1] if errors else f"Reported file missing: {marker}"))
 
         sync_succeeded()
 
@@ -801,7 +820,7 @@ class DownloaderEngine:
             else:
                 tail = last_nonempty or f"yt-dlp exited with code {returncode}"
                 add_error(tail)
-                self._emit(Event(type="error", message=tail))
+                self._emit(Event(type="error", message=errors[-1] if errors else tail))
 
         result = DownloadResult(
             succeeded=succeeded,

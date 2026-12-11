@@ -475,6 +475,7 @@ def _response_etag(resp) -> str | None:
 
 
 _ORIGINAL_APP_DATA_DIR = app_data_dir
+_ORIGINAL_YTDLP_COMMAND = ytdlp_command
 
 
 def _resolve_app_data_dir() -> Path:
@@ -2217,6 +2218,83 @@ class Api:
                     self._console_append("Repair finished.")
                 except Exception as exc:
                     err = str(exc) or "Repair failed."
+                    self._console_append(err)
+                    with self._console_lock:
+                        self._console_state["error"] = err
+                finally:
+                    with self._console_lock:
+                        self._console_state["running"] = False
+                        self._console_state["done"] = True
+
+            threading.Thread(target=worker, daemon=True).start()
+            return {"started": True}
+        except Exception as exc:
+            return {"error": str(exc)}
+
+    def update_ytdlp(self) -> dict:
+        """Explicitly (re)install the latest yt-dlp, even if one is present.
+
+        Unlike repair_tools(), this never skips based on the currently
+        installed version: an old-but-working yt-dlp can fail downloads
+        (e.g. YouTube HTTP 403s fixed in newer releases), so refreshing it
+        must be possible on demand.
+        """
+        try:
+            with self._console_lock:
+                if self._console_state.get("running"):
+                    return {"error": "Another install is already running."}
+                self._console_state = {"running": True, "command": "Updating yt-dlp...", "done": False, "error": None}
+            cancel_event = threading.Event()
+
+            def worker() -> None:
+                try:
+                    def cb(percent, msg):
+                        prefix = "" if percent is None else str(percent)
+                        line = f"{prefix} {msg}".strip()
+                        if line:
+                            self._console_append(line)
+
+                    # Unconditional: never skip based on the current version.
+                    deps.install_ytdlp(cb, cancel_event.is_set)
+
+                    version_text = ""
+                    try:
+                        # deps.ytdlp_command() is canonical; honour a
+                        # web_api-level patch of ytdlp_command too (the
+                        # convention used by older fetch_info tests).
+                        _module_cmd_fn = globals().get("ytdlp_command")
+                        if (
+                            _module_cmd_fn is not None
+                            and _module_cmd_fn is not _ORIGINAL_YTDLP_COMMAND
+                        ):
+                            cmd = _module_cmd_fn()
+                        else:
+                            cmd = deps.ytdlp_command()
+                        if cmd:
+                            version_result = subprocess.run(
+                                [*cmd, "--version"],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                                **subprocess_no_window(),
+                            )
+                            for ver_line in _decode_output(
+                                getattr(version_result, "stdout", "")
+                            ).splitlines():
+                                cleaned = ver_line.strip()
+                                if cleaned:
+                                    version_text = cleaned
+                                    break
+                    except Exception:
+                        version_text = ""
+                    message = (
+                        f"yt-dlp updated: {version_text}" if version_text else "yt-dlp updated."
+                    )
+                    self._console_append(message)
+                    with self._console_lock:
+                        self._console_state["command"] = message
+                except Exception as exc:
+                    err = str(exc) or "yt-dlp update failed."
                     self._console_append(err)
                     with self._console_lock:
                         self._console_state["error"] = err
