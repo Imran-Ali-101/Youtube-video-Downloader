@@ -989,7 +989,10 @@ class TestEngineFixes:
         wrapper.write_text(
             "from __future__ import annotations\n"
             "import sys\n"
-            f"print('STREAMGET_FILE:{env_out / 'newvideo (1080p).mp4'}', flush=True)\n"
+            # Use repr() for the path: on Windows it contains backslashes, and
+            # interpolating it raw into generated source breaks the escape sequences.
+            f"p = {str(env_out / 'newvideo (1080p).mp4')!r}\n"
+            "print(f'STREAMGET_FILE:{p}', flush=True)\n"
             "sys.exit(0)\n",
             encoding="utf-8",
         )

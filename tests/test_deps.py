@@ -757,35 +757,38 @@ def test_install_webview_stack_verification_failure_writes_no_markers(tmp_path: 
         return f"https://example.invalid/{package}-0.0.0-py3-none-any.whl"
 
     try:
-        with patch("app_paths.app_data_dir", return_value=app_dir):
-            # Verification (import webview) fails: no marker may be written.
-            with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
-                with patch("deps._download", side_effect=fake_download):
-                    with patch("deps._import_webview", side_effect=RuntimeError("boom")):
-                        with pytest.raises(RuntimeError, match="could not be imported"):
+        # Pin to Linux so the package list is deterministic (Windows adds
+        # pythonnet/clr_loader/cffi/pycparser) and the assertion stays stable.
+        with patch("deps.sys.platform", "linux"):
+            with patch("app_paths.app_data_dir", return_value=app_dir):
+                # Verification (import webview) fails: no marker may be written.
+                with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+                    with patch("deps._download", side_effect=fake_download):
+                        with patch("deps._import_webview", side_effect=RuntimeError("boom")):
+                            with pytest.raises(RuntimeError, match="could not be imported"):
+                                install_webview_stack()
+
+                assert not list(libs.glob(".installed-*"))
+
+                # A retry must download again (no stale marker), then write markers
+                # only after verification succeeds.
+                with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
+                    with patch("deps._download", side_effect=fake_download):
+                        with patch("deps._import_webview", return_value=object()):
                             install_webview_stack()
 
-            assert not list(libs.glob(".installed-*"))
-
-            # A retry must download again (no stale marker), then write markers
-            # only after verification succeeds.
-            with patch("deps._pypi_wheel_url", side_effect=fake_pypi_wheel_url):
-                with patch("deps._download", side_effect=fake_download):
-                    with patch("deps._import_webview", return_value=object()):
-                        install_webview_stack()
-
-            assert (libs / ".installed-pywebview").exists()
-            # Four packages, downloaded once in the failing call and once in the retry.
-            assert resolved == [
-                "pywebview",
-                "bottle",
-                "proxy_tools",
-                "typing_extensions",
-                "pywebview",
-                "bottle",
-                "proxy_tools",
-                "typing_extensions",
-            ]
+                assert (libs / ".installed-pywebview").exists()
+                # Four packages, downloaded once in the failing call and once in the retry.
+                assert resolved == [
+                    "pywebview",
+                    "bottle",
+                    "proxy_tools",
+                    "typing_extensions",
+                    "pywebview",
+                    "bottle",
+                    "proxy_tools",
+                    "typing_extensions",
+                ]
     finally:
         try:
             sys.path.remove(str(libs))
@@ -1142,7 +1145,7 @@ def test_find_js_runtime_prefers_deno_over_node(tmp_path: Path) -> None:
             with patch("deps.shutil.which", side_effect=fake_which):
                 found = find_js_runtime()
 
-    assert found == "deno:/usr/bin/deno"
+    assert found == f"deno:{os.path.abspath('/usr/bin/deno')}"
 
 
 def test_find_js_runtime_path_fallback(tmp_path: Path) -> None:
@@ -1157,7 +1160,7 @@ def test_find_js_runtime_path_fallback(tmp_path: Path) -> None:
             with patch("deps.shutil.which", side_effect=fake_which):
                 found = find_js_runtime()
 
-    assert found == "node:/opt/nodejs/bin/node"
+    assert found == f"node:{os.path.abspath('/opt/nodejs/bin/node')}"
 
 
 def test_find_js_runtime_none_when_missing(tmp_path: Path) -> None:

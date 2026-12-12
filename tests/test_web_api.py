@@ -77,9 +77,27 @@ def test_is_playlist_url():
 def api(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    # Windows Path.expanduser()/Path.home() use USERPROFILE (falling back to
+    # HOMEDRIVE+HOMEPATH), not HOME. Point all of them at tmp_path so no real
+    # user folder can leak into tests such as expanduser save-dir handling.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOMEDRIVE", "")
+    monkeypatch.setenv("HOMEPATH", str(tmp_path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
     return Api()
+
+
+@pytest.fixture()
+def gate_probes(api, monkeypatch):
+    # Model the OS-specific WebView2 probe: on Windows the requirements gate
+    # requires check_webview2()/_webview2 to be True, while on non-Windows
+    # the probe value is None. Several code paths refresh _webview2 from
+    # check_webview2(), so both must agree with the host platform.
+    value = True if sys.platform.startswith("win") else None
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: value)
+    api._webview2 = value
+    return value
 
 
 def test_add_download_validation(api):
@@ -1376,7 +1394,7 @@ def test_pause_starting_item_is_consumed(api, tmp_path):
     assert item.status == "downloading"
 
 
-def test_pause_queued_item_pending_then_consumed_on_start(api, tmp_path, monkeypatch):
+def test_pause_queued_item_pending_then_consumed_on_start(api, tmp_path, monkeypatch, gate_probes):
     from types import SimpleNamespace
 
     item = _audit_item(api, tmp_path, 1)
@@ -1414,8 +1432,8 @@ def test_pause_queued_item_pending_then_consumed_on_start(api, tmp_path, monkeyp
     monkeypatch.setattr(web_api, "DownloaderEngine", FakeEngine)
     monkeypatch.setattr(api, "_make_request", lambda it: object())
     # The requirements gate re-verifies before starting: report ready.
+    # (gate_probes above supplies the platform-correct WebView2 probe.)
     monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     monkeypatch.setattr(api, "_requirements_present_fast", lambda: (True, []))
     with api.lock:
         api._start_next_locked()
@@ -1498,13 +1516,12 @@ def test_meta_fetch_falls_back_when_direct_thumb_raises(api, tmp_path, monkeypat
     assert any("Thumbnail download failed" in line for line in api.get_logs(0)["lines"])
 
 
-def test_start_next_missing_tool_queue_is_iterative(api, tmp_path, monkeypatch):
+def test_start_next_missing_tool_queue_is_iterative(api, tmp_path, monkeypatch, gate_probes):
     for i in range(1, 601):
         _audit_item(api, tmp_path, i)
     monkeypatch.setattr(api, "_make_request", lambda it: None)
     # Requirements verify ready, so the loop reaches _make_request per item.
     monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     with api.lock:
         api._start_next_locked()
     assert api._active_id is None
@@ -1840,7 +1857,7 @@ def test_update_ffmpeg_installs_even_when_present(api, monkeypatch):
         for line in api.get_install_console(0)["lines"]
     )
     assert version_calls
-    assert version_calls[0][0][0] == "/fake/ffmpeg"
+    assert version_calls[0][0][0] == str(Path("/fake/ffmpeg"))
     assert "-version" in version_calls[0][0]
     assert version_calls[0][1].get("timeout")
 
@@ -1926,7 +1943,9 @@ def _patch_streamget_dir_exists(monkeypatch, exists):
     real_exists = Path.exists
 
     def fake_exists(self):
-        if str(self) == "/usr/share/streamget":
+        # Compare Path objects so the check also matches on Windows, where
+        # str(Path("/usr/share/streamget")) uses backslash separators.
+        if self == Path("/usr/share/streamget"):
             return exists
         return real_exists(self)
 
@@ -2189,9 +2208,8 @@ def test_open_onboarding_starts_install_automatically(api, monkeypatch):
     assert calls == [True]
 
 
-def test_requirements_tick_opens_gate_when_not_ready(api, monkeypatch):
+def test_requirements_tick_opens_gate_when_not_ready(api, monkeypatch, gate_probes):
     monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report(ytdlp=False))
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     calls = []
     monkeypatch.setattr(api, "start_install", lambda: calls.append(True))
 
@@ -2221,7 +2239,7 @@ class _GateFakeEngine:
         return True
 
 
-def test_requirements_tick_closes_gate_and_resumes_paused_item(api, tmp_path, monkeypatch):
+def test_requirements_tick_closes_gate_and_resumes_paused_item(api, tmp_path, monkeypatch, gate_probes):
     item = _audit_item(api, tmp_path, 1)
     item.status = "downloading"
     api._active_id = 1
@@ -2230,7 +2248,6 @@ def test_requirements_tick_closes_gate_and_resumes_paused_item(api, tmp_path, mo
     api._paused = False
 
     monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report(ytdlp=False))
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     install_calls = []
     monkeypatch.setattr(api, "start_install", lambda: install_calls.append(True))
 
@@ -2254,7 +2271,7 @@ def test_requirements_tick_closes_gate_and_resumes_paused_item(api, tmp_path, mo
     )
 
 
-def test_requirements_tick_requeues_gate_item_when_not_active(api, tmp_path, monkeypatch):
+def test_requirements_tick_requeues_gate_item_when_not_active(api, tmp_path, monkeypatch, gate_probes):
     item = _audit_item(api, tmp_path, 1)
     item.status = "waiting"
     item.status_text = "Waiting for tools…"
@@ -2263,7 +2280,6 @@ def test_requirements_tick_requeues_gate_item_when_not_active(api, tmp_path, mon
     api._active_id = None
 
     monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report())
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     start_calls = []
     monkeypatch.setattr(api, "_start_next_locked", lambda: start_calls.append(True))
 
@@ -2293,10 +2309,9 @@ def test_requirements_recovered_does_not_resume_user_paused_item(api, tmp_path):
     assert item.status == "paused"
 
 
-def test_start_next_blocked_until_requirements_ready(api, tmp_path, monkeypatch):
+def test_start_next_blocked_until_requirements_ready(api, tmp_path, monkeypatch, gate_probes):
     item = _audit_item(api, tmp_path, 1)
     monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report(ffmpeg=False))
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     install_calls = []
     monkeypatch.setattr(api, "start_install", lambda: install_calls.append(True))
 
@@ -2310,12 +2325,10 @@ def test_start_next_blocked_until_requirements_ready(api, tmp_path, monkeypatch)
     assert install_calls == [True]
 
 
-def test_start_install_installs_js_runtime_when_missing(api, monkeypatch):
+def test_start_install_installs_js_runtime_when_missing(api, monkeypatch, gate_probes):
     calls = []
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
-    api._webview2 = None
     api._dep_report = _fake_dep_report(js_runtime=False)
 
     def fake_install_js_runtime(cb, cancel):
