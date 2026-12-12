@@ -59,7 +59,7 @@ except ImportError:  # pragma: no cover - pre-upgrade fallback
 
 
 from deps import find_ffmpeg, ytdlp_command
-from engine import DownloadRequest, DownloaderEngine, Event
+from engine import DownloadRequest, DownloaderEngine, Event, sanitize_path_component
 
 _INFO_TEMPLATE = "%(title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(playlist_count)s"
 _PLAYLIST_INFO_TEMPLATE = "%(playlist_title)s\x1f%(uploader)s\x1f%(duration)s\x1f%(thumbnail)s\x1f%(playlist_count)s"
@@ -245,6 +245,125 @@ def _date_label(iso_text: str) -> str:
         return dt.strftime("%d %b %Y %H:%M")
     except Exception:
         return raw[:16].replace("T", " ")
+
+
+def _migrate_history_entries(entries) -> list[dict]:
+    """Group legacy per-file playlist history entries into one grouped entry.
+
+    Safe at display time: never raises and returns the input unchanged on any
+    unexpected problem. Non-playlist entries pass through untouched.
+    """
+    try:
+        if not isinstance(entries, list):
+            return entries
+        out: list[dict] = []
+        groups: dict[str, dict] = {}
+        group_order: list[str] = []
+        legacy_counter = 0
+        for raw in entries:
+            if not isinstance(raw, dict):
+                # Preserve malformed entries as-is (do not raise).
+                out.append(raw)
+                continue
+            if not raw.get("is_playlist"):
+                out.append(raw)
+                continue
+
+            group_id = raw.get("group_id")
+            if not group_id:
+                url = raw.get("url")
+                if url:
+                    group_id = f"legacy-url:{url}"
+                else:
+                    legacy_counter += 1
+                    group_id = f"legacy-{legacy_counter}"
+            group_id = str(group_id)
+
+            if group_id not in groups:
+                # Seed a grouped entry.
+                seed_files: list[str] = []
+                fp = raw.get("filepath")
+                if isinstance(fp, str) and fp:
+                    seed_files.append(fp)
+                for f in (raw.get("files") or []):
+                    if isinstance(f, str) and f and f not in seed_files:
+                        seed_files.append(f)
+                seed_entries = []
+                for e in (raw.get("entries") or []):
+                    if isinstance(e, dict):
+                        seed_entries.append(dict(e))
+                grouped = {
+                    "url": raw.get("url", ""),
+                    "title": raw.get("title") or raw.get("playlist_folder") or "Playlist",
+                    "filepath": seed_files[0] if seed_files else (fp if isinstance(fp, str) else ""),
+                    "files": seed_files,
+                    "entries": seed_entries,
+                    "quality": raw.get("quality", "best"),
+                    "status": raw.get("status", "completed"),
+                    "size_bytes": raw.get("size_bytes") or 0,
+                    "downloaded_at": raw.get("downloaded_at", ""),
+                    "thumb_path": raw.get("thumb_path", "") or "",
+                    "is_playlist": True,
+                    "group_id": raw.get("group_id") or group_id,
+                    "playlist_folder": raw.get("playlist_folder") or "",
+                    "playlist_start": raw.get("playlist_start"),
+                    "playlist_end": raw.get("playlist_end"),
+                }
+                groups[group_id] = grouped
+                group_order.append(group_id)
+                out.append(grouped)
+                continue
+
+            g = groups[group_id]
+            # Merge files.
+            for src in (raw.get("files") or []):
+                if isinstance(src, str) and src and src not in g["files"]:
+                    g["files"].append(src)
+            fp = raw.get("filepath")
+            if isinstance(fp, str) and fp and fp not in g["files"]:
+                g["files"].append(fp)
+            if g["files"]:
+                g["filepath"] = g["files"][0]
+            # Merge per-video entries (unique by index).
+            existing_indexes = {
+                e.get("index") for e in g.get("entries", []) if isinstance(e, dict)
+            }
+            for e in (raw.get("entries") or []):
+                if not isinstance(e, dict):
+                    continue
+                idx = e.get("index")
+                if idx in existing_indexes:
+                    continue
+                g.setdefault("entries", []).append(dict(e))
+                existing_indexes.add(idx)
+            # Sum sizes (best-effort).
+            try:
+                g["size_bytes"] = int(g.get("size_bytes") or 0) + int(raw.get("size_bytes") or 0)
+            except Exception:
+                pass
+            # Keep first non-None range.
+            if g.get("playlist_start") is None and raw.get("playlist_start") is not None:
+                g["playlist_start"] = raw.get("playlist_start")
+            if g.get("playlist_end") is None and raw.get("playlist_end") is not None:
+                g["playlist_end"] = raw.get("playlist_end")
+            # Prefer newest metadata.
+            g["downloaded_at"] = raw.get("downloaded_at") or g.get("downloaded_at", "")
+            g["title"] = raw.get("title") or g.get("title") or "Playlist"
+            g["thumb_path"] = raw.get("thumb_path") or g.get("thumb_path") or ""
+            g["status"] = raw.get("status") or g.get("status") or "completed"
+            if not g.get("playlist_folder") and raw.get("playlist_folder"):
+                g["playlist_folder"] = raw.get("playlist_folder")
+            if not g.get("group_id"):
+                g["group_id"] = raw.get("group_id") or group_id
+
+        # Normalize group_id for legacy seeds that had no group_id.
+        for gid in group_order:
+            g = groups[gid]
+            if not g.get("group_id"):
+                g["group_id"] = gid
+        return out
+    except Exception:
+        return entries
 
 
 # ---------------------------------------------------------------------------
@@ -783,11 +902,6 @@ def _install_copy_and_shortcut(src: Path, dest: Path) -> dict:
     return {"ok": True, "installed": True, "location": str(dest.parent)}
 
 
-def _winget_python_ps() -> str:
-    """Return the PowerShell command used to install Python via winget."""
-    return "winget install --id Python.Python.3.12 -e --accept-source-agreements --accept-package-agreements"
-
-
 @dataclass
 class _Item:
     item_id: int
@@ -799,6 +913,10 @@ class _Item:
     is_playlist: bool = False
     playlist_start: int | None = None
     playlist_end: int | None = None
+    # Current playlist item position (1-based within the selected range) and
+    # the range total (N). None when unknown (e.g. count not reported).
+    playlist_index: int | None = None
+    playlist_count: int | None = None
     open_after: bool = False
     embed_thumbnail: bool = False
     embed_subtitles: bool = False
@@ -812,6 +930,10 @@ class _Item:
     current_file: str = ""
     files: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    group_id: str = ""
+    playlist_folder: str = ""
+    entries: list[dict] = field(default_factory=list)
+    current_entry: int | None = None
     added_at: datetime = field(default_factory=lambda: datetime.now())
     cancel_event: threading.Event = field(default_factory=threading.Event)
     pause_event: threading.Event = field(default_factory=lambda: _set_pause_event())
@@ -827,6 +949,8 @@ def _set_pause_event() -> threading.Event:
 class Api:
     """pywebview js_api object for StreamGet."""
 
+    _REQUIREMENTS_POLL_SECONDS = 5.0
+
     def __init__(self):
         self.config = load_config()
         self.items: list[_Item] = []
@@ -836,6 +960,10 @@ class Api:
         self._dep_report = None
         self._dep_checking = False
         self._webview2: bool | None = None
+        self._onboarding_open = False
+        self._gate_paused_item: int | None = None
+        self._requirements_thread: threading.Thread | None = None
+        self._requirements_stop = threading.Event()
         self._window = None
         self.install_state: dict[str, Any] = {
             "running": False,
@@ -936,17 +1064,35 @@ class Api:
             "webview": self._dep_dict(getattr(report, "webview", None)),
             "ffmpeg": self._dep_dict(getattr(report, "ffmpeg", None)),
             "ytdlp": self._dep_dict(getattr(report, "ytdlp", None)),
+            "js_runtime": self._dep_dict(getattr(report, "js_runtime", None)),
             "ready": bool(ready) if ready is not None else False,
         }
 
     @staticmethod
     def _item_snapshot(item: _Item) -> dict[str, Any]:
         added_iso = item.added_at.isoformat()
+        done_count = (
+            sum(1 for e in item.entries if isinstance(e, dict) and e.get("filepath"))
+            if item.entries
+            else len(item.files)
+        )
+        total_count = item.playlist_count if item.playlist_count is not None else (
+            len(item.entries) if item.entries else None
+        )
         return {
             "id": item.item_id,
             "url": item.url,
             "title": item.title or "",
             "is_playlist": bool(item.is_playlist),
+            "playlist_index": item.playlist_index,
+            "playlist_count": item.playlist_count,
+            "group_id": item.group_id or "",
+            "playlist_folder": item.playlist_folder or "",
+            "playlist_start": item.playlist_start,
+            "playlist_end": item.playlist_end,
+            "entries": [dict(e) for e in item.entries],
+            "done_count": done_count,
+            "total_count": total_count,
             "quality": item.quality,
             "container": item.container,
             "status": item.status,
@@ -972,13 +1118,26 @@ class Api:
                     1 for i in self.items if i.status in {"done", "completed_with_errors"}
                 ),
                 "failed": sum(1 for i in self.items if i.status in {"failed", "cancelled"}),
-                "queued": sum(1 for i in self.items if i.status == "queued"),
+                "queued": sum(1 for i in self.items if i.status in {"queued", "waiting"}),
             }
+            requirements_ready, requirements_missing = self._requirements_status()
             snapshot = {
                 "app_version": APP_VERSION,
                 "config": self._config_snapshot(),
                 "deps": self._deps_snapshot(),
                 "deps_checking": bool(self._dep_checking),
+                "requirements": {
+                    "ready": bool(requirements_ready),
+                    "missing": list(requirements_missing),
+                    # Before the first completed check there is no report
+                    # yet, so we are still checking by definition.
+                    "checking": bool(self._dep_checking) or self._dep_report is None,
+                },
+                "onboarding": {
+                    "open": bool(getattr(self, "_onboarding_open", False)),
+                    "installing": bool(self.install_state.get("running")),
+                    "error": self.install_state.get("error"),
+                },
                 "items": items,
                 "install": dict(self.install_state),
                 "webview2": self._webview2,
@@ -988,6 +1147,7 @@ class Api:
             history = load_history()
         except Exception:
             history = []
+        history = _migrate_history_entries(history)
         clean_history = []
         for entry in history:
             if isinstance(entry, dict):
@@ -995,6 +1155,21 @@ class Api:
                 copied.setdefault("thumb_path", "")
                 clean_history.append(copied)
         snapshot["history"] = clean_history
+        # Playlist folder count = queue playlist items + grouped history playlists.
+        try:
+            queue_playlist_folders = {
+                (i.get("playlist_folder") or i.get("group_id") or str(i.get("id")))
+                for i in items
+                if i.get("is_playlist")
+            }
+            history_playlist_folders = {
+                (h.get("playlist_folder") or h.get("group_id") or str(idx))
+                for idx, h in enumerate(clean_history)
+                if isinstance(h, dict) and h.get("is_playlist")
+            }
+            snapshot["counts"]["playlists"] = len(queue_playlist_folders | history_playlist_folders)
+        except Exception:
+            snapshot["counts"]["playlists"] = sum(1 for i in items if i.get("is_playlist"))
         snapshot["update"] = dict(self._last_update) if self._last_update else {
             "available": False,
             "checking": False,
@@ -1140,6 +1315,8 @@ class Api:
     # Adding downloads + thumbnail meta
     # ------------------------------------------------------------------
     def add_download(self, payload: dict) -> dict:
+        if getattr(self, "_onboarding_open", False):
+            return {"error": "Finish the setup first: required tools are being installed."}
         if not isinstance(payload, dict):
             return {"error": "Invalid download request."}
         url = str(payload.get("url") or "").strip()
@@ -1195,16 +1372,25 @@ class Api:
         thumb_url = str(info.get("thumbnail") or "").strip() or None
         is_playlist = bool(info.get("is_playlist")) or _is_playlist_url(url) or mode == "playlist"
 
+        # A range means "download this slice of the playlist" even if the
+        # requested mode was "video". A range on a plain single video is
+        # ignored (no range stored, no playlist mode forced).
+        has_range = start is not None or end is not None
+        playlist_mode = mode == "playlist" or (is_playlist and has_range)
+        item_mode = "playlist" if playlist_mode else "video"
+        item_playlist_start = start if playlist_mode else None
+        item_playlist_end = end if playlist_mode else None
+
         item = _Item(
             item_id=0,
             url=url,
             quality=quality,
             container=container,
             save_dir=save_dir,
-            mode=mode,
-            is_playlist=is_playlist,
-            playlist_start=start if mode == "playlist" else None,
-            playlist_end=end if mode == "playlist" else None,
+            mode=item_mode,
+            is_playlist=is_playlist or playlist_mode,
+            playlist_start=item_playlist_start,
+            playlist_end=item_playlist_end,
             open_after=bool(payload.get("open_after", cfg.get("open_after", False))),
             embed_thumbnail=bool(payload.get("embed_thumbnail", cfg.get("embed_thumbnail", False))),
             embed_subtitles=bool(payload.get("embed_subtitles", cfg.get("embed_subtitles", False))),
@@ -1214,6 +1400,11 @@ class Api:
         with self.lock:
             item.item_id = self._next_id
             self._next_id += 1
+            if playlist_mode:
+                item.group_id = f"pl-{item.item_id}"
+                item.playlist_folder = sanitize_path_component(
+                    title or f"Playlist {item.item_id}"
+                )
             self.items.append(item)
             self._item_by_id[item.item_id] = item
         self._log(f"Queued: {url}")
@@ -1325,10 +1516,14 @@ class Api:
             playlist_end=item.playlist_end,
             ytdlp_cmd=cmd,
             ffmpeg_path=find_ffmpeg(),
+            js_runtime=deps.find_js_runtime(),
             embed_thumbnail=item.embed_thumbnail,
             embed_subtitles=item.embed_subtitles,
             no_playlist=(item.mode != "playlist"),
             cookies_from_browser=(self.config.get("cookies_browser") or None),
+            playlist_folder=(
+                (item.playlist_folder or None) if item.mode == "playlist" else None
+            ),
         )
         # Compatibility: an older engine's DownloadRequest may not accept
         # every flag. Keep only the kwargs it actually declares (instead of
@@ -1365,12 +1560,41 @@ class Api:
     def _start_next_locked(self) -> None:
         if self._active_id is not None:
             return
+        # Re-verify requirements immediately before starting an item. The
+        # caller holds the lock; this check is the gate that keeps a
+        # download from starting with a tool missing or unverified.
+        first_candidate = None
+        for candidate in self.items:
+            if candidate.status in {"queued", "waiting"}:
+                first_candidate = candidate
+                break
+        if first_candidate is None:
+            self._active_engine = None
+            return
+        fresh_report = None
+        try:
+            fresh_report = deps.check_dependencies()
+        except Exception:
+            fresh_report = None
+        if fresh_report is not None:
+            self._dep_report = fresh_report
+        if sys.platform.startswith("win"):
+            try:
+                self._webview2 = deps.check_webview2()
+            except Exception:
+                pass
+        gate_ready, gate_missing = self._requirements_status()
+        if not gate_ready:
+            first_candidate.status = "queued"
+            first_candidate.status_text = "Waiting for tools…"
+            self._open_onboarding(gate_missing)
+            return
         # Iterative loop (not recursion): a long queue of items that all
         # fail immediately (e.g. yt-dlp missing) must not grow the stack.
         while True:
             next_item = None
             for candidate in self.items:
-                if candidate.status == "queued":
+                if candidate.status in {"queued", "waiting"}:
                     next_item = candidate
                     break
             if next_item is None:
@@ -1433,10 +1657,52 @@ class Api:
                 self._fail_item(item_id, str(exc))
             return
 
+    @staticmethod
+    def _entry_for_index(item: _Item, index: int | None) -> dict | None:
+        if index is None:
+            return None
+        for entry in item.entries:
+            if entry.get("index") == index:
+                return entry
+        return None
+
+    @staticmethod
+    def _find_entry_thumb(item: _Item, filepath: str) -> str:
+        """Find a thumbnail image for a finished playlist entry file."""
+        if not filepath:
+            return ""
+        try:
+            video_path = Path(filepath)
+            folder = item.save_dir / (item.playlist_folder or "")
+            if not folder.exists():
+                folder = video_path.parent
+            stem = video_path.stem
+            # Prefer an image with the same stem (yt-dlp writes sidecar thumbs).
+            for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                candidate = folder / f"{stem}{ext}"
+                if candidate.exists():
+                    return str(candidate)
+            # Fallback: any image containing the [video id] token from the filename.
+            m = re.search(r"\[([^\[\]]+)\](?=\s*(?:\(|$))", stem)
+            if m:
+                vid = m.group(1)
+                for p in sorted(folder.iterdir()):
+                    if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"} and f"[{vid}]" in p.name:
+                        return str(p)
+        except Exception:
+            return ""
+        return ""
+
     def _progress_text(self, item: _Item, paused: bool | None = None) -> str:
         if paused is None:
             paused = item.status == "paused"
         parts: list[str] = []
+        # Show "k of N" (range count) when a playlist item position is known.
+        if item.playlist_index is not None:
+            if item.playlist_count is not None:
+                parts.append(f"{item.playlist_index} of {item.playlist_count}")
+            else:
+                parts.append(str(item.playlist_index))
         if item.percent is not None:
             try:
                 parts.append(f"{item.percent:.0f}%")
@@ -1453,7 +1719,34 @@ class Api:
             item = self._item_by_id.get(item_id)
             if item is None:
                 return
-            if event.type == "progress":
+            if event.type == "playlist_begin":
+                index = event.playlist_index
+                if index is not None:
+                    item.current_entry = index
+                    entry = self._entry_for_index(item, index)
+                    if entry is None:
+                        entry = {
+                            "index": index,
+                            "title": event.filename or "",
+                            "status": "downloading",
+                            "percent": None,
+                            "speed": "",
+                            "eta": "",
+                            "filepath": "",
+                            "error": None,
+                            "thumb_path": "",
+                        }
+                        item.entries.append(entry)
+                    else:
+                        entry["title"] = event.filename or entry.get("title") or ""
+                        entry["status"] = "downloading"
+                        entry.setdefault("percent", None)
+                        entry.setdefault("speed", "")
+                        entry.setdefault("eta", "")
+                        entry.setdefault("filepath", "")
+                        entry.setdefault("error", None)
+                        entry.setdefault("thumb_path", "")
+            elif event.type == "progress":
                 item.speed = event.speed or ""
                 item.eta = event.eta or ""
                 if event.percent is not None:
@@ -1470,12 +1763,45 @@ class Api:
                     item.status_text = self._progress_text(item, paused=item.status == "paused")
                 else:
                     item.status_text = "Paused" if item.status == "paused" else "Downloading…"
+                if item.current_entry is not None:
+                    entry = self._entry_for_index(item, item.current_entry)
+                    if entry is not None:
+                        entry["percent"] = item.percent
+                        entry["speed"] = item.speed
+                        entry["eta"] = item.eta
+                        if item.status == "paused":
+                            entry["status"] = "downloading"
+            elif event.type == "playlist_item":
+                # Map the absolute playlist index to "k of N" within the
+                # selected range. N is the range count (not the full playlist).
+                start = item.playlist_start or 1
+                total = event.playlist_count
+                stop = item.playlist_end
+                if stop is not None:
+                    n = stop - start + 1
+                    if total is not None:
+                        n = min(stop, total) - start + 1
+                elif total is not None:
+                    n = total - start + 1
+                else:
+                    n = None
+                n = max(0, n) if n is not None else None
+                k = event.playlist_index - start + 1 if event.playlist_index is not None else None
+                item.playlist_index = k
+                item.playlist_count = n
+                # Do not touch percent/errors/status here; the next progress
+                # event (or the existing status) renders the updated text.
             elif event.type == "log":
                 if event.message:
                     self._log(event.message)
             elif event.type == "error":
                 message = event.message or "Download error"
                 item.errors.append(message)
+                if item.current_entry is not None:
+                    entry = self._entry_for_index(item, item.current_entry)
+                    if entry is not None and not entry.get("filepath"):
+                        entry["error"] = message
+                        entry["status"] = "failed"
                 self._log(message)
             elif event.type == "file_finished":
                 if event.filepath:
@@ -1483,6 +1809,16 @@ class Api:
                     name = event.filename or Path(event.filepath).name
                     item.current_file = name
                     item.status_text = name
+                    if item.current_entry is not None:
+                        entry = self._entry_for_index(item, item.current_entry)
+                        if entry is not None:
+                            entry["filepath"] = event.filepath
+                            entry["status"] = "done"
+                            entry["percent"] = 100.0
+                            entry["error"] = None
+                            entry["thumb_path"] = self._find_entry_thumb(item, event.filepath)
+                            if not entry.get("title"):
+                                entry["title"] = name
                     self._log(f"File finished: {name}")
             elif event.type == "finished":
                 if event.message:
@@ -1544,7 +1880,23 @@ class Api:
             ok = bool(getattr(result, "ok", False))
             succeeded = int(getattr(result, "succeeded", 0) or 0)
 
-            if cancelled and not ok:
+            # A failed (not cancelled, nothing succeeded) download while a
+            # required tool is now missing was interrupted by the tool
+            # disappearing, not by a bad link/file: park it as waiting so
+            # recovery can retry it instead of failing it permanently.
+            waiting_for_tools = False
+            if not ok and not cancelled and succeeded == 0:
+                try:
+                    tools_present, _tools_missing = self._requirements_present_fast()
+                except Exception:
+                    tools_present = True
+                if not tools_present:
+                    waiting_for_tools = True
+
+            if waiting_for_tools:
+                item.status = "waiting"
+                item.status_text = "Waiting for tools…"
+            elif cancelled and not ok:
                 item.status = "cancelled"
                 first_err = item.errors[0] if item.errors else "Cancelled"
                 item.status_text = _shorten(first_err, 120) or "Cancelled"
@@ -1568,6 +1920,26 @@ class Api:
                 first_err = item.errors[0] if item.errors else "Download failed"
                 item.status_text = _shorten(first_err, 120)
 
+            # Playlist per-entry finalization: keep the group outcome truthful.
+            # A single failed video never fails the whole playlist when others
+            # succeeded (the existing completed_with_errors branch above).
+            if item.mode == "playlist" and item.entries:
+                if cancelled and not ok:
+                    final_entry_status = "failed"
+                elif waiting_for_tools:
+                    final_entry_status = "waiting"
+                elif ok:
+                    final_entry_status = "done"
+                else:
+                    final_entry_status = "failed"
+                for entry in item.entries:
+                    if entry.get("status") == "downloading":
+                        entry["status"] = final_entry_status
+                        if final_entry_status == "done":
+                            entry["percent"] = 100.0
+                        elif final_entry_status == "failed" and not entry.get("error"):
+                            entry["error"] = item.errors[0] if item.errors else "Download failed"
+
             if item.status in {"done", "completed_with_errors"}:
                 item.percent = 100.0
 
@@ -1581,7 +1953,9 @@ class Api:
                 self._active_id = None
                 self._active_engine = None
                 self._paused = False
-                if not self._stop_all:
+                # Waiting items are not complete: do not advance the queue
+                # as if this item finished. Recovery requeues and retries it.
+                if not self._stop_all and not waiting_for_tools:
                     self._start_next_locked()
 
         # Phase 2 (lock released): history writes (disk I/O) and opening the
@@ -1598,6 +1972,40 @@ class Api:
                 self._log(f"Could not open downloaded file: {exc}")
 
     def _record_history_locked(self, item: _Item, *, status: str) -> None:
+        # Playlist items are recorded as a single grouped history entry.
+        if item.mode == "playlist":
+            total_size = 0
+            for path_str in item.files:
+                try:
+                    path = Path(path_str)
+                    if path.exists():
+                        total_size += path.stat().st_size
+                except Exception:
+                    pass
+            files = list(item.files)
+            entry = {
+                "url": item.url,
+                "title": item.title or item.playlist_folder or f"Playlist {item.item_id}",
+                "filepath": files[0] if files else "",
+                "files": files,
+                "entries": [dict(e) for e in item.entries],
+                "quality": item.quality,
+                "status": status,
+                "size_bytes": total_size,
+                "downloaded_at": datetime.now(timezone.utc).isoformat(),
+                "thumb_path": item.thumb_path or "",
+                "is_playlist": True,
+                "group_id": item.group_id or f"pl-{item.item_id}",
+                "playlist_folder": item.playlist_folder or "",
+                "playlist_start": item.playlist_start,
+                "playlist_end": item.playlist_end,
+            }
+            try:
+                add_history(entry)
+            except Exception:
+                pass
+            return
+
         for path_str in item.files:
             try:
                 path = Path(path_str)
@@ -1811,6 +2219,59 @@ class Api:
     def open_path_api(self, path: str) -> dict:
         return self.open_any(path)
 
+    def open_playlist_folder(self, item_id: int) -> dict:
+        with self.lock:
+            item = self._item_by_id.get(int(item_id))
+            if item is None:
+                return {"error": "Playlist not found."}
+            if not item.is_playlist and item.mode != "playlist":
+                return {"error": "This item is not a playlist."}
+            folder = item.save_dir / (
+                item.playlist_folder
+                or sanitize_path_component(item.title or f"Playlist {item.item_id}")
+            )
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            return {"error": f"Could not create playlist folder: {exc}"}
+        ok = bool(open_path(str(folder)))
+        if not ok:
+            return {"error": "Could not open the playlist folder."}
+        return {"ok": True}
+
+    def retry_failed_items(self, item_id: int) -> dict:
+        with self.lock:
+            item = self._item_by_id.get(int(item_id))
+            if item is None:
+                return {"error": "Playlist not found."}
+            if self._active_id == item_id or item.status in {"downloading", "paused"}:
+                return {"error": "Cannot retry while the playlist is active."}
+            failed = [
+                e for e in item.entries
+                if isinstance(e, dict) and e.get("status") == "failed"
+            ]
+            if not failed:
+                return {"error": "No failed items to retry."}
+            for e in failed:
+                e["status"] = "queued"
+                e["error"] = None
+            # Clear item-level error state so the re-run reflects the new attempt.
+            item.errors = []
+            item.status = "queued"
+            item.status_text = "Queued"
+            item.cancel_event = threading.Event()
+            item.pause_event = _set_pause_event()
+            item.pause_pending = False
+            item.current_entry = None
+            item.percent = None
+            item.speed = ""
+            item.eta = ""
+            self._stop_all = False
+            retried = len(failed)
+            if self._active_id is None:
+                self._start_next_locked()
+        return {"ok": True, "retried": retried}
+
     def get_thumb(self, path: str) -> str | None:
         if not path:
             return None
@@ -1856,11 +2317,15 @@ class Api:
         return clean
 
     def finish_onboarding(self) -> dict:
+        requirements_ready, _missing = self._requirements_status()
+        if not requirements_ready:
+            return {"ok": False, "error": "Required tools are not ready yet."}
         with self.lock:
             try:
                 self.config = update_config(onboarded=True)
             except Exception:
                 self.config = {**self.config, "onboarded": True}
+        self._close_onboarding()
         return {"ok": True, "onboarded": True}
 
     def save_settings(self, payload: dict):
@@ -1902,6 +2367,292 @@ class Api:
     # ------------------------------------------------------------------
     # Dependency check + tool installation
     # ------------------------------------------------------------------
+    def _requirements_status(self) -> tuple[bool, list[str]]:
+        """Verified readiness from the latest dep report.
+
+        Ready only when ytdlp, ffmpeg, js_runtime and webview were all
+        found (their version probes exited 0). On Windows webview2 must
+        also be True. Python/tkinter are informational, not requirements.
+        With no report yet the gate has not been verified: not ready,
+        with no missing names to list.
+        """
+        report = getattr(self, "_dep_report", None)
+        if report is None:
+            return (False, [])
+        missing: list[str] = []
+        for field_name in ("ytdlp", "ffmpeg", "js_runtime", "webview"):
+            status = getattr(report, field_name, None)
+            if isinstance(status, bool):
+                found = status
+            else:
+                found = bool(getattr(status, "found", False))
+            if not found:
+                missing.append(field_name)
+        if sys.platform.startswith("win") and getattr(self, "_webview2", None) is not True:
+            missing.append("webview2")
+        return (not missing, missing)
+
+    def _requirements_present_fast(self) -> tuple[bool, list[str]]:
+        """Existence-only readiness check (no version subprocesses).
+
+        Used after a failed download to detect a tool that disappeared
+        mid-download quickly.
+        """
+        missing: list[str] = []
+        # yt-dlp: honour a web_api-level patch of ytdlp_command, else deps.
+        try:
+            module_cmd_fn = globals().get("ytdlp_command")
+            if module_cmd_fn is not None and module_cmd_fn is not _ORIGINAL_YTDLP_COMMAND:
+                cmd = module_cmd_fn()
+            else:
+                cmd = deps.ytdlp_command()
+        except Exception:
+            cmd = None
+        ytdlp_present = False
+        if cmd:
+            first = cmd[0] if isinstance(cmd, (list, tuple)) else cmd
+            first_text = str(first or "")
+            if first_text:
+                try:
+                    if Path(first_text).exists():
+                        ytdlp_present = True
+                    elif "/" not in first_text and "\\" not in first_text:
+                        # A bare command name: ytdlp_command() only returns
+                        # it when it resolved the tool, so treat as present.
+                        ytdlp_present = True
+                except Exception:
+                    ytdlp_present = False
+        if not ytdlp_present:
+            missing.append("ytdlp")
+        # ffmpeg: honour a web_api-level patch of find_ffmpeg, else deps.
+        try:
+            module_ffmpeg_fn = globals().get("find_ffmpeg")
+            if module_ffmpeg_fn is not None and module_ffmpeg_fn is not _ORIGINAL_FIND_FFMPEG:
+                ffmpeg_path = module_ffmpeg_fn()
+            else:
+                ffmpeg_path = deps.find_ffmpeg()
+        except Exception:
+            ffmpeg_path = None
+        if not ffmpeg_path:
+            missing.append("ffmpeg")
+        try:
+            js_runtime = deps.find_js_runtime()
+        except Exception:
+            js_runtime = None
+        if not js_runtime:
+            missing.append("js_runtime")
+        try:
+            webview_present = bool(deps.webview_available())
+        except Exception:
+            webview_present = False
+        if not webview_present:
+            missing.append("webview")
+        if sys.platform.startswith("win") and getattr(self, "_webview2", None) is not True:
+            missing.append("webview2")
+        return (not missing, missing)
+
+    def _open_onboarding(self, missing=None) -> None:
+        if missing is None:
+            _ready, missing = self._requirements_status()
+        if isinstance(missing, str):
+            missing_list = [missing] if missing else []
+        else:
+            missing_list = list(missing) if missing else []
+        with self.lock:
+            self._onboarding_open = True
+        if missing_list:
+            self._log(f"Required tools are missing: {', '.join(missing_list)}.")
+        else:
+            self._log("Required tools are missing.")
+        with self.lock:
+            install_running = bool(self.install_state.get("running"))
+        if not install_running:
+            self.start_install()
+
+    def _close_onboarding(self) -> None:
+        with self.lock:
+            self._onboarding_open = False
+
+    def _requirements_lost(self, missing) -> None:
+        if isinstance(missing, str):
+            missing_list = [missing] if missing else []
+        else:
+            missing_list = list(missing) if missing else []
+        with self.lock:
+            if getattr(self, "_onboarding_open", False):
+                # Gate already open: just ensure an install is running.
+                if not self.install_state.get("running"):
+                    self.start_install()
+                return
+            self._onboarding_open = True
+            active_id = self._active_id
+            if active_id is not None:
+                item = self._item_by_id.get(active_id)
+                if item is not None:
+                    already_gate_paused = getattr(self, "_gate_paused_item", None) == active_id
+                    user_paused = bool(self._paused) and not already_gate_paused
+                    engine = self._active_engine
+                    if engine is not None and getattr(engine, "pause_supported", True):
+                        try:
+                            engine.pause()
+                        except Exception:
+                            pass
+                    try:
+                        item.pause_event.clear()
+                    except Exception:
+                        pass
+                    if not user_paused:
+                        self._gate_paused_item = active_id
+                        self._paused = True
+                    item.status = "waiting"
+                    item.status_text = "Waiting for tools…"
+            if not self.install_state.get("running"):
+                self.start_install()
+            self._log(
+                f"Required tools are missing: {', '.join(missing_list)}. Reinstalling."
+                if missing_list
+                else "Required tools are missing. Reinstalling."
+            )
+
+    def _requirements_recovered(self) -> None:
+        with self.lock:
+            gate_was_open = bool(getattr(self, "_onboarding_open", False))
+            gate_item_id = getattr(self, "_gate_paused_item", None)
+            waiting_items = [item for item in self.items if item.status == "waiting"]
+            if not gate_was_open and gate_item_id is None and not waiting_items:
+                return
+            self._close_onboarding()
+            should_start_next = False
+            if gate_item_id is not None:
+                self._gate_paused_item = None
+                gate_item = self._item_by_id.get(gate_item_id)
+                if gate_item is not None:
+                    if self._active_id == gate_item_id:
+                        if self._paused or gate_item.status in {"waiting", "paused"}:
+                            engine = self._active_engine
+                            if engine is not None:
+                                try:
+                                    engine.resume()
+                                except Exception:
+                                    pass
+                            try:
+                                gate_item.pause_event.set()
+                            except Exception:
+                                pass
+                            self._paused = False
+                            gate_item.status = "downloading"
+                            gate_item.status_text = (
+                                self._progress_text(gate_item, paused=False)
+                                if (gate_item.percent is not None or gate_item.speed or gate_item.eta)
+                                else "Downloading…"
+                            )
+                        elif gate_item.status == "waiting":
+                            gate_item.status = "queued"
+                            gate_item.status_text = "Queued"
+                    elif gate_item.status in {"waiting", "paused"}:
+                        gate_item.status = "queued"
+                        gate_item.status_text = "Queued"
+                        should_start_next = True
+            # Requeue any other waiting items (for example one parked by
+            # _finish_item when its tool vanished). An item the user
+            # paused themselves stays paused and is not resumed.
+            for waiting_item in waiting_items:
+                if gate_item_id is not None and waiting_item.item_id == gate_item_id:
+                    continue
+                if self._active_id == waiting_item.item_id:
+                    if self._paused:
+                        waiting_item.status = "paused"
+                        waiting_item.status_text = (
+                            self._progress_text(waiting_item, paused=True)
+                            if (waiting_item.percent is not None or waiting_item.speed or waiting_item.eta)
+                            else "Paused"
+                        )
+                    elif waiting_item.status == "waiting":
+                        waiting_item.status = "downloading"
+                    continue
+                if waiting_item.status == "waiting":
+                    waiting_item.status = "queued"
+                    waiting_item.status_text = "Queued"
+                    should_start_next = True
+            self._log("All required tools are ready again.")
+            if should_start_next and self._active_id is None and any(
+                item.status == "queued" for item in self.items
+            ):
+                self._start_next_locked()
+
+    def _requirements_tick(self) -> None:
+        with self.lock:
+            if self.install_state.get("running"):
+                return
+        try:
+            report = deps.check_dependencies()
+        except Exception as exc:
+            self._log(f"Requirements check failed: {exc}")
+            return
+        if report is None:
+            return
+        webview2_value = None
+        try:
+            checker = getattr(deps, "check_webview2", None)
+            if callable(checker):
+                webview2_value = checker()
+        except Exception:
+            webview2_value = None
+        with self.lock:
+            self._dep_report = report
+            self._webview2 = webview2_value
+            ready, missing = self._requirements_status()
+        if ready:
+            self._requirements_recovered()
+        else:
+            self._requirements_lost(missing)
+
+    def _requirements_watcher_loop(self) -> None:
+        while not self._requirements_stop.is_set():
+            try:
+                self._requirements_tick()
+            except Exception as exc:
+                try:
+                    self._log(f"Requirements watcher failed: {exc}")
+                except Exception:
+                    pass
+            self._requirements_stop.wait(self._REQUIREMENTS_POLL_SECONDS)
+
+    def start_requirements_watcher(self):
+        with self.lock:
+            thread = getattr(self, "_requirements_thread", None)
+            if thread is not None:
+                try:
+                    if thread.is_alive():
+                        return thread
+                except Exception:
+                    return thread
+            stop_event = getattr(self, "_requirements_stop", None)
+            if stop_event is None:
+                stop_event = threading.Event()
+                self._requirements_stop = stop_event
+            stop_event.clear()
+            thread = threading.Thread(target=self._requirements_watcher_loop, daemon=True)
+            self._requirements_thread = thread
+        thread.start()
+        return thread
+
+    def stop_requirements_watcher(self) -> None:
+        stop_event = getattr(self, "_requirements_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        with self.lock:
+            self._requirements_thread = None
+
+    def retry_install(self) -> dict:
+        with self.lock:
+            try:
+                self.install_state["error"] = None
+            except Exception:
+                pass
+        self.start_install()
+        return {"ok": True}
+
     def start_dep_check(self) -> None:
         with self.lock:
             if self._dep_checking:
@@ -1930,10 +2681,13 @@ class Api:
             if error_text:
                 self._log(f"Dependency check failed: {error_text}")
             elif report is not None:
-                if getattr(report, "ready", False):
+                check_ready, check_missing = self._requirements_status()
+                if check_ready:
                     self._log("Dependency check: python, yt-dlp, ffmpeg and webview are available.")
+                    self._close_onboarding()
                 else:
                     self._log("Dependency check: some tools are missing. Open Settings & Paths.")
+                    self._open_onboarding(check_missing)
 
         try:
             threading.Thread(target=worker, daemon=True).start()
@@ -1976,50 +2730,6 @@ class Api:
                     cb(None, "Installing interface libraries…")
                     deps.install_webview_stack(cb, cancel_event.is_set)
 
-                # 1. Windows only: install Python via winget if not on PATH.
-                if sys.platform.startswith("win"):
-                    if shutil.which("python") is None and shutil.which("python3") is None:
-                        cb(None, "Python not found on PATH. Installing Python via winget…")
-                        winget_cmd = _winget_python_ps()
-                        proc = subprocess.Popen(
-                            ["powershell", "-NoProfile", "-NonInteractive", "-Command", winget_cmd],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                            text=True,
-                            encoding="utf-8",
-                            errors="replace",
-                            **subprocess_no_window(),
-                        )
-                        rc = None
-                        winget_cancelled = False
-                        if proc.stdout is not None:
-                            for line in proc.stdout:
-                                if cancel_event.is_set():
-                                    winget_cancelled = True
-                                    try:
-                                        proc.terminate()
-                                    except Exception:
-                                        pass
-                                    break
-                                cb(None, line)
-                                self._console_append(line)
-                        try:
-                            rc = _wait_bounded(proc, timeout=600)
-                        except subprocess.TimeoutExpired as exc:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                            raise RuntimeError(
-                                "Python install via winget timed out."
-                            ) from exc
-                        if rc is None:
-                            rc = getattr(proc, "returncode", 0)
-                        if winget_cancelled or cancel_event.is_set():
-                            raise RuntimeError("Download cancelled.")
-                        if rc != 0:
-                            raise RuntimeError(f"Python install failed (winget exit {rc}).")
-
                 current_report = report
                 if current_report is None:
                     current_report = deps.check_dependencies()
@@ -2037,10 +2747,14 @@ class Api:
 
                 missing = any(
                     not getattr(getattr(current_report, field_name, None), "found", False)
-                    for field_name in ("ytdlp", "ffmpeg")
+                    for field_name in ("ytdlp", "ffmpeg", "js_runtime")
                 )
                 unverified: list[str] = []
-                for field_name, fn_name in (("ytdlp", "install_ytdlp"), ("ffmpeg", "install_ffmpeg")):
+                for field_name, fn_name in (
+                    ("ytdlp", "install_ytdlp"),
+                    ("ffmpeg", "install_ffmpeg"),
+                    ("js_runtime", "install_js_runtime"),
+                ):
                     status = getattr(current_report, field_name, None)
                     if status is not None and getattr(status, "found", False):
                         version = getattr(status, "version", None)
@@ -2049,6 +2763,13 @@ class Api:
 
                 if missing:
                     deps.install_missing(current_report, cb, cancel_event.is_set)
+                    # install_missing() only handles yt-dlp/ffmpeg; install
+                    # the JavaScript runtime in the same run when missing.
+                    js_status = getattr(current_report, "js_runtime", None)
+                    if js_status is None or not getattr(js_status, "found", False):
+                        if cancel_event.is_set():
+                            raise RuntimeError("Download cancelled.")
+                        deps.install_js_runtime(cb, cancel_event.is_set)
                 for fn_name in unverified:
                     if cancel_event.is_set():
                         raise RuntimeError("Download cancelled.")
@@ -2100,7 +2821,7 @@ class Api:
         self._log("Cancelling install…")
 
     # ------------------------------------------------------------------
-    # Install console (PowerShell / winget / repair tools)
+    # Install console (PowerShell / repair tools)
     # ------------------------------------------------------------------
     def _console_append(self, line: str) -> None:
         text = str(line).rstrip("\n").rstrip("\r")
@@ -2129,55 +2850,6 @@ class Api:
         with self._console_lock:
             self._console_lines = []
         return {"ok": True}
-
-    def install_python(self) -> dict:
-        try:
-            if not sys.platform.startswith("win"):
-                return {"error": "On Linux, install Python with your package manager: sudo apt install python3"}
-            with self._console_lock:
-                if self._console_state.get("running"):
-                    return {"error": "Another install is already running."}
-                cmd = _winget_python_ps()
-                self._console_state = {"running": True, "command": cmd, "done": False, "error": None}
-            self._console_append("$ " + cmd)
-
-            def worker() -> None:
-                rc = None
-                try:
-                    proc = subprocess.Popen(
-                        ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.STDOUT,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        **subprocess_no_window(),
-                    )
-                    try:
-                        if proc.stdout is not None:
-                            for line in proc.stdout:
-                                self._console_append(line)
-                    finally:
-                        rc = proc.wait()
-                    if rc != 0:
-                        err = f"winget exited with code {rc}"
-                        self._console_append(err)
-                        with self._console_lock:
-                            self._console_state["error"] = err
-                except Exception as exc:
-                    err = str(exc) or "Install failed."
-                    self._console_append(err)
-                    with self._console_lock:
-                        self._console_state["error"] = err
-                finally:
-                    with self._console_lock:
-                        self._console_state["running"] = False
-                        self._console_state["done"] = True
-
-            threading.Thread(target=worker, daemon=True).start()
-            return {"started": True}
-        except Exception as exc:
-            return {"error": str(exc)}
 
     def open_powershell(self) -> dict:
         try:

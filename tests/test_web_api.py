@@ -25,7 +25,6 @@ from web_api import (
     _release_from_atom,
     _release_from_json,
     _shortcut_ps,
-    _winget_python_ps,
 )
 
 
@@ -499,20 +498,6 @@ def test_uninstall_cleanup_argv(monkeypatch, tmp_path):
 # PowerShell / install console (v2.7)
 # ---------------------------------------------------------------------------
 
-def test_winget_python_ps():
-    cmd = _winget_python_ps()
-    assert "winget install --id Python.Python.3.12" in cmd
-    assert "--accept-source-agreements" in cmd
-    assert "--accept-package-agreements" in cmd
-
-
-def test_install_python_linux_error(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "linux")
-    result = api.install_python()
-    assert "error" in result
-    assert "apt install python3" in result["error"]
-
-
 def test_open_powershell_linux_error(api, monkeypatch):
     monkeypatch.setattr(sys, "platform", "linux")
     result = api.open_powershell()
@@ -587,70 +572,6 @@ def test_repair_tools_runs_missing_and_unverified(api, monkeypatch):
     assert "Repair finished." in console
 
 
-def test_install_python_fake_popen_success(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-
-    class FakeProc:
-        def __init__(self):
-            self.stdout = ["hello\n", "world\n"]
-            self.returncode = 0
-
-        def wait(self):
-            return 0
-
-    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: FakeProc())
-
-    res = api.install_python()
-    assert res == {"started": True}
-
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        with api._console_lock:
-            if api._console_state.get("done"):
-                break
-        time.sleep(0.05)
-
-    console = api.get_install_console(0)["lines"]
-    assert "hello" in console
-    assert "world" in console
-    with api._console_lock:
-        state = dict(api._console_state)
-    assert state["done"] is True
-    assert state["error"] is None
-
-
-def test_install_python_fake_popen_failure(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-
-    class FakeProc:
-        def __init__(self):
-            self.stdout = ["oops\n"]
-            self.returncode = 1
-
-        def wait(self):
-            return 1
-
-    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: FakeProc())
-
-    res = api.install_python()
-    assert res == {"started": True}
-
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        with api._console_lock:
-            if api._console_state.get("done"):
-                break
-        time.sleep(0.05)
-
-    with api._console_lock:
-        state = dict(api._console_state)
-    assert state["done"] is True
-    assert state["error"] is not None
-    assert "code 1" in state["error"]
-    console = api.get_install_console(0)["lines"]
-    assert any("code 1" in line for line in console)
-
-
 # ---------------------------------------------------------------------------
 # Onboarding / v3.0 start_install extensions
 # ---------------------------------------------------------------------------
@@ -661,6 +582,9 @@ def test_onboarding_config_default_and_finish(tmp_path, monkeypatch):
     api = Api()
     state = api.get_state()
     assert state["config"]["onboarded"] is False
+    # Finishing requires verified-ready requirements.
+    api._webview2 = True
+    api._dep_report = _ready_dep_report()
     res = api.finish_onboarding()
     assert res == {"ok": True, "onboarded": True}
     assert api.get_state()["config"]["onboarded"] is True
@@ -680,8 +604,9 @@ def test_start_install_installs_webview_stack_when_missing(api, monkeypatch):
         raise RuntimeError("stop-after-webview")
 
     monkeypatch.setattr(web_api.deps, "install_webview_stack", fake_install_webview_stack)
-    # prevent python winget path from triggering
     monkeypatch.setattr(sys, "platform", "linux")
+    # Avoid a follow-up dep check reopening the gate and retrying installs.
+    monkeypatch.setattr(api, "start_dep_check", lambda: None)
 
     api.start_install()
     deadline = time.time() + 5
@@ -701,97 +626,8 @@ def _ready_dep_report():
         ffmpeg=DepStatus("ffmpeg", True, "/usr/bin/ffmpeg", version="6.0"),
         ytdlp=DepStatus("yt-dlp", True, "/usr/bin/yt-dlp", version="2026.01.01"),
         webview=DepStatus("webview", True, "ok"),
+        js_runtime=DepStatus("js-runtime", True, "/usr/bin/deno", version="2.0"),
     )
-
-
-def test_start_install_winget_python_when_missing(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
-    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
-    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: True)
-
-    class FakeProc:
-        def __init__(self):
-            self.stdout = ["line1\n"]
-        def wait(self):
-            return 0
-
-    popen_calls = []
-    def fake_popen(cmd, *a, **k):
-        popen_calls.append(cmd)
-        return FakeProc()
-
-    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
-
-    api.start_install()
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if not api.install_state.get("running"):
-            break
-        time.sleep(0.05)
-
-    console = api.get_install_console(0)["lines"]
-    assert "line1" in console
-    # winget command was invoked
-    assert any("winget install --id Python.Python.3.12" in " ".join(c) for c in popen_calls)
-    # install proceeded to completion
-    assert api.install_state.get("done") is True
-    assert api.install_state.get("error") is None
-
-
-def test_start_install_winget_python_failure(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
-    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
-
-    class FakeProc:
-        def __init__(self):
-            self.stdout = ["fail\n"]
-        def wait(self):
-            return 1
-
-    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: FakeProc())
-
-    api.start_install()
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if not api.install_state.get("running"):
-            break
-        time.sleep(0.05)
-
-    assert api.install_state.get("running") is False
-    assert api.install_state.get("done") is False
-    assert "winget exit" in str(api.install_state.get("error"))
-
-
-def test_start_install_skips_winget_when_python_on_path(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
-    monkeypatch.setattr(web_api.shutil, "which", lambda name: "/usr/bin/python3" if name == "python3" else None)
-    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
-    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: True)
-
-    popen_calls = []
-    def fake_popen(cmd, *a, **k):
-        popen_calls.append(cmd)
-        class P:
-            stdout = []
-            def wait(self):
-                return 0
-        return P()
-
-    monkeypatch.setattr(web_api.subprocess, "Popen", fake_popen)
-
-    api.start_install()
-    deadline = time.time() + 5
-    while time.time() < deadline:
-        if not api.install_state.get("running"):
-            break
-        time.sleep(0.05)
-
-    # No winget Popen should have been called
-    assert not any("winget" in " ".join(str(x) for x in c) for c in popen_calls)
 
 
 # ---------------------------------------------------------------------------
@@ -1577,6 +1413,10 @@ def test_pause_queued_item_pending_then_consumed_on_start(api, tmp_path, monkeyp
 
     monkeypatch.setattr(web_api, "DownloaderEngine", FakeEngine)
     monkeypatch.setattr(api, "_make_request", lambda it: object())
+    # The requirements gate re-verifies before starting: report ready.
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
+    monkeypatch.setattr(api, "_requirements_present_fast", lambda: (True, []))
     with api.lock:
         api._start_next_locked()
 
@@ -1597,64 +1437,6 @@ def _poll_install_done(api, timeout=5):
         if not api.install_state.get("running"):
             break
         time.sleep(0.05)
-
-
-def test_start_install_winget_timeout(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
-    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
-
-    class FakeProc:
-        def __init__(self):
-            self.stdout = ["installing\n"]
-            self.terminated = False
-
-        def terminate(self):
-            self.terminated = True
-
-        def wait(self, timeout=None):
-            raise subprocess.TimeoutExpired("winget", timeout or 600)
-
-    proc = FakeProc()
-    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: proc)
-    api.start_install()
-    _poll_install_done(api)
-    assert api.install_state.get("running") is False
-    assert api.install_state.get("done") is False
-    assert "timed out" in str(api.install_state.get("error"))
-    assert "winget" in str(api.install_state.get("error"))
-    assert proc.terminated is True
-
-
-def test_start_install_winget_cancel_terminates(api, monkeypatch):
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
-    monkeypatch.setattr(web_api.shutil, "which", lambda name: None)
-
-    def gen():
-        yield "first\n"
-        api._install_cancel.set()
-        yield "second\n"
-
-    class FakeProc:
-        def __init__(self):
-            self.stdout = gen()
-            self.terminated = False
-
-        def terminate(self):
-            self.terminated = True
-
-        def wait(self, timeout=None):
-            return -15
-
-    proc = FakeProc()
-    monkeypatch.setattr(web_api.subprocess, "Popen", lambda *a, **k: proc)
-    api.start_install()
-    _poll_install_done(api)
-    assert proc.terminated is True
-    assert api.install_state.get("running") is False
-    assert api.install_state.get("done") is False
-    assert "cancel" in str(api.install_state.get("error")).lower()
 
 
 def test_write_start_menu_shortcut_failure_and_timeout(tmp_path, monkeypatch):
@@ -1720,6 +1502,9 @@ def test_start_next_missing_tool_queue_is_iterative(api, tmp_path, monkeypatch):
     for i in range(1, 601):
         _audit_item(api, tmp_path, i)
     monkeypatch.setattr(api, "_make_request", lambda it: None)
+    # Requirements verify ready, so the loop reaches _make_request per item.
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _ready_dep_report())
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
     with api.lock:
         api._start_next_locked()
     assert api._active_id is None
@@ -1934,6 +1719,86 @@ def test_make_request_passes_cookies_from_browser(api, tmp_path, monkeypatch):
     api.config["cookies_browser"] = ""
     req2 = api._make_request(item)
     assert req2.cookies_from_browser is None
+
+
+def test_make_request_passes_js_runtime(api, tmp_path, monkeypatch):
+    from dataclasses import dataclass, field as dc_field
+
+    @dataclass
+    class FakeRequest:
+        url: str
+        save_dir: Path
+        quality: str = "1080"
+        container: str = "mp4"
+        playlist_start: object = None
+        playlist_end: object = None
+        ytdlp_cmd: list = dc_field(default_factory=list)
+        ffmpeg_path: object = None
+        js_runtime: object = None
+
+    monkeypatch.setattr(web_api, "DownloadRequest", FakeRequest)
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(
+        web_api.deps, "find_js_runtime", lambda: "node:/usr/bin/node"
+    )
+    item = _audit_item(api, tmp_path, 1)
+
+    req = api._make_request(item)
+    assert req.js_runtime == "node:/usr/bin/node"
+
+
+def test_make_request_js_runtime_none_when_not_found(api, tmp_path, monkeypatch):
+    from dataclasses import dataclass, field as dc_field
+
+    @dataclass
+    class FakeRequest:
+        url: str
+        save_dir: Path
+        quality: str = "1080"
+        container: str = "mp4"
+        playlist_start: object = None
+        playlist_end: object = None
+        ytdlp_cmd: list = dc_field(default_factory=list)
+        ffmpeg_path: object = None
+        js_runtime: object = None
+
+    monkeypatch.setattr(web_api, "DownloadRequest", FakeRequest)
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(web_api.deps, "find_js_runtime", lambda: None)
+    item = _audit_item(api, tmp_path, 1)
+
+    req = api._make_request(item)
+    assert req.js_runtime is None
+
+
+def test_make_request_drops_js_runtime_for_older_engine(api, tmp_path, monkeypatch):
+    from dataclasses import dataclass, field as dc_field
+
+    @dataclass
+    class FakeRequest:
+        url: str
+        save_dir: Path
+        quality: str = "1080"
+        container: str = "mp4"
+        playlist_start: object = None
+        playlist_end: object = None
+        ytdlp_cmd: list = dc_field(default_factory=list)
+        ffmpeg_path: object = None
+        # No js_runtime: an older engine must still accept the request.
+
+    monkeypatch.setattr(web_api, "DownloadRequest", FakeRequest)
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(
+        web_api.deps, "find_js_runtime", lambda: "node:/usr/bin/node"
+    )
+    item = _audit_item(api, tmp_path, 1)
+
+    req = api._make_request(item)
+    assert req.url == item.url
+    assert not hasattr(req, "js_runtime")
 
 
 def test_update_ffmpeg_installs_even_when_present(api, monkeypatch):
@@ -2188,3 +2053,1009 @@ def test_apply_windows_update_restart_required_no_autoclose(api, tmp_path, monke
     # No auto-close anymore: closing is restart_app()'s job.
     assert window.destroy_calls == 0
     assert _FakeTimer.instances == []
+
+
+# ---------------------------------------------------------------------------
+# Verified requirements gate, watcher, and mid-download tool loss
+# ---------------------------------------------------------------------------
+
+def _fake_dep_report(**found_overrides):
+    from deps import DependencyReport, DepStatus
+
+    found = {
+        "python": True,
+        "tkinter": True,
+        "ffmpeg": True,
+        "ytdlp": True,
+        "webview": True,
+        "js_runtime": True,
+    }
+    found.update(found_overrides)
+
+    def status(name, key):
+        return DepStatus(
+            name,
+            found[key],
+            "ok" if found[key] else "missing",
+            version="1.0" if found[key] else None,
+        )
+
+    return DependencyReport(
+        python=status("python", "python"),
+        tkinter=status("tkinter", "tkinter"),
+        ffmpeg=status("ffmpeg", "ffmpeg"),
+        ytdlp=status("yt-dlp", "ytdlp"),
+        webview=status("webview", "webview"),
+        js_runtime=status("js-runtime", "js_runtime"),
+    )
+
+
+def test_no_winget_python_install_logic_remains(api):
+    assert not hasattr(web_api, "_winget_python_ps")
+    assert not hasattr(api, "install_python")
+
+
+def test_requirements_status_all_found_and_each_missing(api, monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    api._dep_report = _fake_dep_report()
+    api._webview2 = None
+    ready, missing = api._requirements_status()
+    assert ready is True
+    assert missing == []
+
+    # Python/tkinter are informational only.
+    api._dep_report = _fake_dep_report(python=False, tkinter=False)
+    ready, missing = api._requirements_status()
+    assert ready is True
+    assert missing == []
+
+    for field in ("ytdlp", "ffmpeg", "js_runtime", "webview"):
+        api._dep_report = _fake_dep_report(**{field: False})
+        ready, missing = api._requirements_status()
+        assert ready is False
+        assert field in missing
+
+    # Windows: webview2 must be True; False or None counts as missing.
+    monkeypatch.setattr(sys, "platform", "win32")
+    api._dep_report = _fake_dep_report()
+    api._webview2 = False
+    ready, missing = api._requirements_status()
+    assert ready is False
+    assert "webview2" in missing
+    api._webview2 = None
+    ready, missing = api._requirements_status()
+    assert ready is False
+    assert "webview2" in missing
+    api._webview2 = True
+    ready, missing = api._requirements_status()
+    assert ready is True
+    assert missing == []
+
+    # Non-Windows: webview2 None is not missing.
+    monkeypatch.setattr(sys, "platform", "linux")
+    api._webview2 = None
+    ready, missing = api._requirements_status()
+    assert ready is True
+    assert "webview2" not in missing
+
+
+def test_get_state_requirements_and_onboarding_shape(api):
+    state = api.get_state()
+    assert set(state["requirements"]) == {"ready", "missing", "checking"}
+    assert state["requirements"]["ready"] is False
+    assert state["requirements"]["missing"] == []
+    # No report yet: still checking by definition.
+    assert state["requirements"]["checking"] is True
+    assert state["onboarding"] == {"open": False, "installing": False, "error": None}
+
+    api._dep_report = _fake_dep_report()
+    api._webview2 = True
+    api._onboarding_open = True
+    api._dep_checking = True
+    api.install_state["running"] = True
+    api.install_state["error"] = "boom"
+    state = api.get_state()
+    assert state["requirements"] == {"ready": True, "missing": [], "checking": True}
+    assert state["onboarding"] == {"open": True, "installing": True, "error": "boom"}
+
+
+def test_add_download_blocked_while_gate_open(api, tmp_path):
+    api._onboarding_open = True
+    result = api.add_download(
+        {
+            "url": "https://www.youtube.com/watch?v=abc123",
+            "save_dir": str(tmp_path),
+        }
+    )
+    assert result == {"error": "Finish the setup first: required tools are being installed."}
+    assert api.items == []
+
+
+def test_open_onboarding_starts_install_automatically(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(api, "start_install", lambda: calls.append(True))
+
+    api._open_onboarding(["ytdlp"])
+    assert api._onboarding_open is True
+    assert calls == [True]
+    assert any("ytdlp" in line for line in api.get_logs(0)["lines"])
+
+    # While an install is already running, opening again does not restart it.
+    api.install_state["running"] = True
+    api._close_onboarding()
+    assert api._onboarding_open is False
+    api._open_onboarding(["ffmpeg"])
+    assert api._onboarding_open is True
+    assert calls == [True]
+
+
+def test_requirements_tick_opens_gate_when_not_ready(api, monkeypatch):
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report(ytdlp=False))
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
+    calls = []
+    monkeypatch.setattr(api, "start_install", lambda: calls.append(True))
+
+    api._requirements_tick()
+
+    assert api._onboarding_open is True
+    assert calls == [True]
+    assert api.get_state()["requirements"]["ready"] is False
+    assert "ytdlp" in api.get_state()["requirements"]["missing"]
+    assert any("Reinstalling" in line for line in api.get_logs(0)["lines"])
+
+
+class _GateFakeEngine:
+    pause_supported = True
+    resume_supported = True
+
+    def __init__(self):
+        self.pause_calls = 0
+        self.resume_calls = 0
+
+    def pause(self):
+        self.pause_calls += 1
+        return True
+
+    def resume(self):
+        self.resume_calls += 1
+        return True
+
+
+def test_requirements_tick_closes_gate_and_resumes_paused_item(api, tmp_path, monkeypatch):
+    item = _audit_item(api, tmp_path, 1)
+    item.status = "downloading"
+    api._active_id = 1
+    engine = _GateFakeEngine()
+    api._active_engine = engine
+    api._paused = False
+
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report(ytdlp=False))
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
+    install_calls = []
+    monkeypatch.setattr(api, "start_install", lambda: install_calls.append(True))
+
+    api._requirements_tick()
+    assert api._onboarding_open is True
+    assert engine.pause_calls == 1
+    assert item.status == "waiting"
+    assert item.status_text == "Waiting for tools…"
+    assert api._gate_paused_item == 1
+    assert install_calls == [True]
+
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report())
+    api._requirements_tick()
+    assert api._onboarding_open is False
+    assert engine.resume_calls == 1
+    assert item.status == "downloading"
+    assert api._paused is False
+    assert api._gate_paused_item is None
+    assert any(
+        "All required tools are ready again." in line for line in api.get_logs(0)["lines"]
+    )
+
+
+def test_requirements_tick_requeues_gate_item_when_not_active(api, tmp_path, monkeypatch):
+    item = _audit_item(api, tmp_path, 1)
+    item.status = "waiting"
+    item.status_text = "Waiting for tools…"
+    api._onboarding_open = True
+    api._gate_paused_item = 1
+    api._active_id = None
+
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report())
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
+    start_calls = []
+    monkeypatch.setattr(api, "_start_next_locked", lambda: start_calls.append(True))
+
+    api._requirements_tick()
+
+    assert api._onboarding_open is False
+    assert item.status == "queued"
+    assert api._gate_paused_item is None
+    assert start_calls == [True]
+
+
+def test_requirements_recovered_does_not_resume_user_paused_item(api, tmp_path):
+    item = _audit_item(api, tmp_path, 1)
+    item.status = "waiting"
+    item.status_text = "Waiting for tools…"
+    api._active_id = 1
+    api._paused = True
+    api._onboarding_open = True
+    api._gate_paused_item = None
+    engine = _GateFakeEngine()
+    api._active_engine = engine
+
+    api._requirements_recovered()
+
+    assert engine.resume_calls == 0
+    assert api._onboarding_open is False
+    assert item.status == "paused"
+
+
+def test_start_next_blocked_until_requirements_ready(api, tmp_path, monkeypatch):
+    item = _audit_item(api, tmp_path, 1)
+    monkeypatch.setattr(web_api.deps, "check_dependencies", lambda: _fake_dep_report(ffmpeg=False))
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
+    install_calls = []
+    monkeypatch.setattr(api, "start_install", lambda: install_calls.append(True))
+
+    with api.lock:
+        api._start_next_locked()
+
+    assert api._active_id is None
+    assert item.status == "queued"
+    assert item.status_text == "Waiting for tools…"
+    assert api._onboarding_open is True
+    assert install_calls == [True]
+
+
+def test_start_install_installs_js_runtime_when_missing(api, monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    monkeypatch.setattr(web_api.deps, "check_webview2", lambda: None)
+    api._webview2 = None
+    api._dep_report = _fake_dep_report(js_runtime=False)
+
+    def fake_install_js_runtime(cb, cancel):
+        calls.append("js_runtime")
+        cb(None, "JavaScript runtime installed.")
+        return Path("deno")
+
+    monkeypatch.setattr(web_api.deps, "install_js_runtime", fake_install_js_runtime)
+    monkeypatch.setattr(
+        web_api.deps, "install_ytdlp", lambda cb, cancel: calls.append("ytdlp")
+    )
+    monkeypatch.setattr(
+        web_api.deps, "install_ffmpeg", lambda cb, cancel: calls.append("ffmpeg")
+    )
+    monkeypatch.setattr(api, "start_dep_check", lambda: None)
+
+    api.start_install()
+    _poll_install_done(api)
+
+    assert calls.count("js_runtime") == 1
+    assert api.install_state.get("done") is True
+    assert api.install_state.get("error") is None
+
+
+def test_finish_item_waiting_when_tool_missing(api, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    item = _audit_item(api, tmp_path, 1, title="My Video")
+    item.status = "downloading"
+    api._active_id = 1
+    api._active_engine = object()
+
+    monkeypatch.setattr(api, "_requirements_present_fast", lambda: (False, ["ytdlp"]))
+    history_calls = []
+    monkeypatch.setattr(web_api, "add_history", lambda entry: history_calls.append(entry))
+    advance_calls = []
+    monkeypatch.setattr(api, "_start_next_locked", lambda: advance_calls.append(True))
+
+    result = SimpleNamespace(
+        ok=False, succeeded=0, files=[], errors=["yt-dlp exploded"], returncode=1
+    )
+    api._finish_item(1, result)
+
+    assert item.status == "waiting"
+    assert item.status_text == "Waiting for tools…"
+    assert item.errors == ["yt-dlp exploded"]
+    assert history_calls == []
+    assert advance_calls == []
+    assert api._active_id is None
+    # Waiting items count as queued.
+    assert api.get_state()["counts"]["queued"] == 1
+
+
+def test_finish_onboarding_refuses_when_not_ready(api):
+    api._dep_report = _fake_dep_report(ffmpeg=False)
+    api._webview2 = True
+
+    result = api.finish_onboarding()
+
+    assert result == {"ok": False, "error": "Required tools are not ready yet."}
+    assert api.get_state()["config"]["onboarded"] is False
+
+
+def test_retry_install_clears_error_and_starts(api, monkeypatch):
+    api.install_state["error"] = "boom"
+    api.install_state["running"] = False
+    calls = []
+    monkeypatch.setattr(api, "start_install", lambda: calls.append(True))
+
+    result = api.retry_install()
+
+    assert result == {"ok": True}
+    assert calls == [True]
+    assert api.install_state.get("error") is None
+
+
+def test_requirements_present_fast_reports_missing(api, tmp_path, monkeypatch):
+    ytdlp_file = tmp_path / "yt-dlp"
+    ytdlp_file.write_bytes(b"fake")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(web_api.deps, "ytdlp_command", lambda: [str(ytdlp_file)])
+    monkeypatch.setattr(web_api.deps, "find_ffmpeg", lambda: Path("/usr/bin/ffmpeg"))
+    monkeypatch.setattr(web_api.deps, "find_js_runtime", lambda: "deno:/usr/bin/deno")
+    monkeypatch.setattr(web_api.deps, "webview_available", lambda: True)
+    api._webview2 = None
+
+    ready, missing = api._requirements_present_fast()
+    assert ready is True
+    assert missing == []
+
+    monkeypatch.setattr(web_api.deps, "ytdlp_command", lambda: None)
+    ready, missing = api._requirements_present_fast()
+    assert ready is False
+    assert missing == ["ytdlp"]
+
+
+def test_requirements_watcher_start_stop_idempotent(api, monkeypatch):
+    monkeypatch.setattr(api, "_requirements_tick", lambda: None)
+
+    thread = api.start_requirements_watcher()
+    assert thread is not None
+    assert api._requirements_thread is thread
+    assert thread.is_alive()
+
+    again = api.start_requirements_watcher()
+    assert again is thread
+
+    api.stop_requirements_watcher()
+    assert api._requirements_stop.is_set()
+    assert api._requirements_thread is None
+
+
+# ---------------------------------------------------------------------------
+# Playlist range routing + "k of N" progress
+# ---------------------------------------------------------------------------
+
+
+def test_add_download_playlist_range_forces_playlist_mode(api):
+    # Playlist URL + mode "video" + range -> treated as playlist download.
+    result = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "video",
+        "start": 2,
+        "end": 3,
+    })
+    assert result.get("ok") is True
+    item = api.items[0]
+    assert item.playlist_start == 2
+    assert item.playlist_end == 3
+    assert item.mode == "playlist"
+
+
+def test_add_download_plain_video_range_ignored(api):
+    # A range on a plain single video (no playlist signal) is ignored.
+    result = api.add_download({
+        "url": "https://www.youtube.com/watch?v=abc123",
+        "mode": "video",
+        "start": 2,
+        "end": 3,
+    })
+    assert result.get("ok") is True
+    item = api.items[0]
+    assert item.playlist_start is None
+    assert item.playlist_end is None
+    assert item.mode == "video"
+
+
+def test_add_download_playlist_mode_no_range(api):
+    result = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+    })
+    assert result.get("ok") is True
+    item = api.items[0]
+    assert item.playlist_start is None
+    assert item.playlist_end is None
+    assert item.mode == "playlist"
+
+
+def test_add_download_invalid_range_errors(api):
+    # Non-integer start/end
+    bad_start = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+        "start": "abc",
+    })
+    assert "error" in bad_start
+    assert "whole number" in bad_start["error"] or "1 or higher" in bad_start["error"]
+
+    bad_end = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+        "end": "xyz",
+    })
+    assert "error" in bad_end
+    assert "whole number" in bad_end["error"] or "1 or higher" in bad_end["error"]
+
+    zero_start = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+        "start": 0,
+    })
+    assert "error" in zero_start
+    assert "1 or higher" in zero_start["error"]
+
+    zero_end = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+        "end": 0,
+    })
+    assert "error" in zero_end
+    assert "1 or higher" in zero_end["error"]
+
+    reversed_range = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+        "start": 5,
+        "end": 2,
+    })
+    assert "error" in reversed_range
+    assert "greater than or equal" in reversed_range["error"]
+
+
+def test_make_request_ranged_playlist_no_playlist_false(api, monkeypatch, tmp_path):
+    # A ranged playlist item must produce a request with the range and
+    # no_playlist False (i.e. playlist download).
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(web_api.deps, "find_js_runtime", lambda: None)
+    item = web_api._Item(
+        item_id=1,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        playlist_start=2,
+        playlist_end=3,
+    )
+    req = api._make_request(item)
+    assert req is not None
+    assert req.playlist_start == 2
+    assert req.playlist_end == 3
+    assert req.no_playlist is False
+
+
+def test_handle_engine_event_playlist_item_range_progress(api, tmp_path):
+    from engine import Event
+
+    item = web_api._Item(
+        item_id=1,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        playlist_start=2,
+        playlist_end=3,
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item.item_id] = item
+
+    # index 2 (absolute) with start=2,end=3,total=10 -> k=1, N=2
+    api._handle_engine_event(1, Event(type="playlist_item", playlist_index=2, playlist_count=10))
+    assert item.playlist_index == 1
+    assert item.playlist_count == 2
+
+    # index 3 -> k=2 of 2
+    api._handle_engine_event(1, Event(type="playlist_item", playlist_index=3, playlist_count=10))
+    assert item.playlist_index == 2
+    assert item.playlist_count == 2
+
+    # A following progress event renders "k of N" in status_text.
+    api._handle_engine_event(1, Event(type="progress", percent=45.0, speed="1.2 MiB/s", eta="00:10"))
+    assert "2 of 2" in item.status_text
+    assert "45%" in item.status_text
+    assert "1.2 MiB/s" in item.status_text
+
+
+def test_handle_engine_event_playlist_item_open_range(api, tmp_path):
+    from engine import Event
+
+    # start=2, end=None, total=10 -> N = 9
+    item = web_api._Item(
+        item_id=2,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        playlist_start=2,
+        playlist_end=None,
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item.item_id] = item
+
+    api._handle_engine_event(2, Event(type="playlist_item", playlist_index=2, playlist_count=10))
+    assert item.playlist_index == 1
+    assert item.playlist_count == 9
+
+
+def test_handle_engine_event_playlist_item_unknown_count(api, tmp_path):
+    from engine import Event
+
+    # count NA (None) and no stop -> N unknown (None)
+    item = web_api._Item(
+        item_id=3,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        playlist_start=2,
+        playlist_end=None,
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item.item_id] = item
+
+    api._handle_engine_event(3, Event(type="playlist_item", playlist_index=2, playlist_count=None))
+    assert item.playlist_index == 1
+    assert item.playlist_count is None
+
+    # status text shows just k when N unknown
+    api._handle_engine_event(3, Event(type="progress", percent=10.0))
+    assert item.status_text.startswith("1") or " 1 " in item.status_text or "1 ·" in item.status_text
+    assert "of" not in item.status_text
+
+
+def test_handle_engine_event_playlist_item_clamps_stop(api, tmp_path):
+    from engine import Event
+
+    # stop beyond playlist size clamps: start=2, stop=99, total=5 -> N=4
+    item = web_api._Item(
+        item_id=4,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        playlist_start=2,
+        playlist_end=99,
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item.item_id] = item
+
+    api._handle_engine_event(4, Event(type="playlist_item", playlist_index=2, playlist_count=5))
+    assert item.playlist_index == 1
+    assert item.playlist_count == 4
+
+    api._handle_engine_event(4, Event(type="playlist_item", playlist_index=5, playlist_count=5))
+    assert item.playlist_index == 4
+    assert item.playlist_count == 4
+
+    api._handle_engine_event(4, Event(type="progress", percent=50.0))
+    assert "4 of 4" in item.status_text
+
+
+# ---------------------------------------------------------------------------
+# Playlist group / per-entry tracking (v2.3 grouped queue + history)
+# ---------------------------------------------------------------------------
+
+def test_add_download_playlist_sets_group_and_folder(api, monkeypatch, tmp_path):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(web_api.deps, "find_js_runtime", lambda: None)
+    result = api.add_download({
+        "url": "https://www.youtube.com/playlist?list=PLabc",
+        "mode": "playlist",
+        "save_dir": str(tmp_path),
+        "info": {"title": "My Playlist", "is_playlist": True},
+    })
+    assert result.get("ok") is True
+    item = api.items[0]
+    assert item.group_id == f"pl-{item.item_id}"
+    assert item.playlist_folder == "My Playlist"
+    assert item.mode == "playlist"
+
+    req = api._make_request(item)
+    assert req is not None
+    assert req.playlist_folder == "My Playlist"
+    assert req.no_playlist is False
+
+
+def test_add_download_single_video_no_playlist_folder(api, monkeypatch, tmp_path):
+    monkeypatch.setattr(web_api, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(web_api, "find_ffmpeg", lambda: None)
+    monkeypatch.setattr(web_api.deps, "find_js_runtime", lambda: None)
+    result = api.add_download({
+        "url": "https://www.youtube.com/watch?v=abc123",
+        "mode": "video",
+        "save_dir": str(tmp_path),
+    })
+    assert result.get("ok") is True
+    item = api.items[0]
+    assert item.group_id == ""
+    assert item.playlist_folder == ""
+    req = api._make_request(item)
+    assert req is not None
+    # Single video must not pass a playlist folder.
+    assert getattr(req, "playlist_folder", None) in (None, "")
+
+
+def test_handle_engine_event_playlist_entry_lifecycle(api, tmp_path):
+    from engine import Event
+
+    # Set up a real playlist folder with a thumbnail sidecar for index 1.
+    pl_folder = tmp_path / "My Playlist"
+    pl_folder.mkdir(parents=True)
+    thumb = pl_folder / "001 - First [abc123] (720p).jpg"
+    thumb.write_bytes(b"fakejpg")
+
+    item = web_api._Item(
+        item_id=10,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="720",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        group_id="pl-10",
+        playlist_folder="My Playlist",
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item.item_id] = item
+        api._active_id = item.item_id
+
+    # playlist_begin creates the entry as downloading.
+    api._handle_engine_event(10, Event(type="playlist_begin", playlist_index=1, filename="First"))
+    assert item.current_entry == 1
+    assert len(item.entries) == 1
+    e1 = item.entries[0]
+    assert e1["index"] == 1
+    assert e1["title"] == "First"
+    assert e1["status"] == "downloading"
+
+    # progress updates the active entry.
+    api._handle_engine_event(10, Event(type="progress", percent=33.5, speed="1.0MiB/s", eta="00:30", filename="First"))
+    assert e1["percent"] == 33.5
+    assert e1["speed"] == "1.0MiB/s"
+    assert e1["eta"] == "00:30"
+
+    # file_finished marks the entry done and resolves thumb.
+    finished_path = str(pl_folder / "001 - First [abc123] (720p).mp4")
+    api._handle_engine_event(10, Event(type="file_finished", filepath=finished_path, filename="001 - First [abc123] (720p).mp4"))
+    assert e1["status"] == "done"
+    assert e1["percent"] == 100.0
+    assert e1["filepath"] == finished_path
+    assert e1["thumb_path"] == str(thumb)
+
+    # Second entry: begins then errors (no filepath) -> failed with error.
+    api._handle_engine_event(10, Event(type="playlist_begin", playlist_index=2, filename="Second"))
+    assert item.current_entry == 2
+    api._handle_engine_event(10, Event(type="error", message="HTTP Error 403"))
+    e2 = [e for e in item.entries if e["index"] == 2][0]
+    assert e2["status"] == "failed"
+    assert e2["error"] == "HTTP Error 403"
+    # item-level errors also recorded.
+    assert any("403" in err for err in item.errors)
+
+    # playlist_item mapping still works.
+    api._handle_engine_event(10, Event(type="playlist_item", playlist_index=2, playlist_count=2))
+    assert item.playlist_index == 2
+    assert item.playlist_count == 2
+
+
+def test_finish_item_playlist_partial_failure_marks_entries(api, tmp_path):
+    """One failed entry with one succeeded file -> completed_with_errors, not failed."""
+    f1 = tmp_path / "a.mp4"
+    f1.write_bytes(b"data")
+
+    item = web_api._Item(
+        item_id=20,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        group_id="pl-20",
+        playlist_folder="PL",
+        entries=[
+            {"index": 1, "title": "A", "status": "done", "percent": 100.0, "speed": "", "eta": "", "filepath": str(f1), "error": None, "thumb_path": ""},
+            {"index": 2, "title": "B", "status": "downloading", "percent": 50.0, "speed": "", "eta": "", "filepath": "", "error": None, "thumb_path": ""},
+        ],
+        files=[str(f1)],
+        errors=["Some items failed"],
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[item.item_id] = item
+        api._active_id = item.item_id
+
+    # Simulate engine result: not ok overall, but 1 succeeded.
+    class R:
+        ok = False
+        succeeded = 1
+        files = [str(f1)]
+        errors = ["Some items failed"]
+        returncode = 1
+
+    api._finish_item(20, R())
+
+    assert item.status == "completed_with_errors"
+    statuses = {e["index"]: e["status"] for e in item.entries}
+    assert statuses[1] == "done"
+    # The still-downloading entry is marked failed (not left dangling).
+    assert statuses[2] == "failed"
+    assert item.entries[1]["error"]
+
+
+def test_record_history_grouped_playlist_single_entry(api, tmp_path, monkeypatch):
+    recorded = []
+
+    def fake_add_history(entry):
+        recorded.append(entry)
+
+    monkeypatch.setattr(web_api, "add_history", fake_add_history)
+
+    f1 = tmp_path / "001 - A.mp4"
+    f2 = tmp_path / "002 - B.mp4"
+    f3 = tmp_path / "003 - C.mp4"
+    for p in (f1, f2, f3):
+        p.write_bytes(b"x" * 10)
+
+    item = web_api._Item(
+        item_id=30,
+        url="https://www.youtube.com/playlist?list=PLabc",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        group_id="pl-30",
+        playlist_folder="My PL",
+        playlist_start=1,
+        playlist_end=3,
+        title="My PL",
+        files=[str(f1), str(f2), str(f3)],
+        entries=[
+            {"index": 1, "title": "A", "status": "done", "filepath": str(f1)},
+            {"index": 2, "title": "B", "status": "done", "filepath": str(f2)},
+            {"index": 3, "title": "C", "status": "done", "filepath": str(f3)},
+        ],
+    )
+
+    with api.lock:
+        api._record_history_locked(item, status="completed")
+
+    # Exactly one grouped history entry for the whole playlist.
+    assert len(recorded) == 1
+    h = recorded[0]
+    assert h["is_playlist"] is True
+    assert h["group_id"] == "pl-30"
+    assert h["playlist_folder"] == "My PL"
+    assert h["playlist_start"] == 1
+    assert h["playlist_end"] == 3
+    assert h["files"] == [str(f1), str(f2), str(f3)]
+    assert h["filepath"] == str(f1)
+    assert len(h["entries"]) == 3
+    assert h["size_bytes"] == 30
+
+
+def test_migrate_history_entries_merges_legacy_playlist(api, monkeypatch):
+    # Two legacy per-file entries (same url, is_playlist, no group_id) -> one grouped entry.
+    legacy = [
+        {"url": "https://yt/PL", "title": "Old 1", "filepath": "/tmp/a.mp4", "is_playlist": True, "status": "completed", "size_bytes": 100, "downloaded_at": "2024-01-01T00:00:00Z", "playlist_start": 1, "playlist_end": 2},
+        {"url": "https://yt/PL", "title": "Old 2", "filepath": "/tmp/b.mp4", "is_playlist": True, "status": "completed", "size_bytes": 200, "downloaded_at": "2024-01-02T00:00:00Z", "playlist_start": None, "playlist_end": None},
+        # non-playlist entry must pass through untouched
+        {"url": "https://yt/v", "title": "Single", "filepath": "/tmp/v.mp4", "is_playlist": False, "status": "completed", "size_bytes": 50},
+    ]
+
+    merged = web_api._migrate_history_entries(legacy)
+    # one grouped playlist + one single
+    assert len(merged) == 2
+    pl = [e for e in merged if isinstance(e, dict) and e.get("is_playlist")][0]
+    single = [e for e in merged if isinstance(e, dict) and not e.get("is_playlist")][0]
+    assert pl["files"] == ["/tmp/a.mp4", "/tmp/b.mp4"]
+    assert pl["filepath"] == "/tmp/a.mp4"
+    assert pl["size_bytes"] == 300
+    assert pl["playlist_start"] == 1
+    assert pl["playlist_end"] == 2
+    assert pl["group_id"]  # assigned
+    assert single["title"] == "Single"
+
+    # Malformed entries must not raise and must be preserved.
+    messy = [
+        "not-a-dict",
+        42,
+        {"url": "https://yt/PL2", "is_playlist": True, "filepath": "/tmp/c.mp4", "status": "completed"},
+        {"is_playlist": True, "filepath": "/tmp/d.mp4", "status": "completed"},  # no url, no group_id
+    ]
+    out = web_api._migrate_history_entries(messy)
+    assert "not-a-dict" in out
+    assert 42 in out
+    # the two valid playlist dicts become grouped entries (different keys: one has url, other no url -> different groups)
+    dicts = [e for e in out if isinstance(e, dict)]
+    assert len(dicts) == 2
+    assert all(e.get("is_playlist") for e in dicts)
+
+
+def test_migrate_history_entries_does_not_raise_on_garbage():
+    # Should never raise; returns input unchanged on total failure.
+    assert web_api._migrate_history_entries(None) is None
+    assert web_api._migrate_history_entries("oops") == "oops"
+
+
+def test_counts_playlists(api, tmp_path, monkeypatch):
+    # One queued playlist item + one grouped history playlist = 2 playlist folders.
+    pl_item = web_api._Item(
+        item_id=1,
+        url="https://yt/PL",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        group_id="pl-1",
+        playlist_folder="FolderA",
+    )
+    with api.lock:
+        api.items.append(pl_item)
+        api._item_by_id[1] = pl_item
+
+    monkeypatch.setattr(web_api, "load_history", lambda: [
+        {"is_playlist": True, "group_id": "pl-h1", "playlist_folder": "FolderB", "url": "u", "status": "completed"},
+        {"is_playlist": False, "url": "u2", "status": "completed"},
+    ])
+    state = api.get_state()
+    assert state["counts"]["playlists"] == 2
+    # Also confirm the item snapshot carries the new fields.
+    snap = state["items"][0]
+    assert snap["group_id"] == "pl-1"
+    assert snap["playlist_folder"] == "FolderA"
+    assert snap["entries"] == []
+    assert snap["done_count"] == 0
+
+
+def test_open_playlist_folder_creates_and_opens(api, tmp_path, monkeypatch):
+    opened = {}
+
+    def fake_open(path):
+        opened["path"] = path
+        return True
+
+    monkeypatch.setattr(web_api, "open_path", fake_open)
+
+    item = web_api._Item(
+        item_id=5,
+        url="https://yt/PL",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        group_id="pl-5",
+        playlist_folder="MyFolder",
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[5] = item
+
+    res = api.open_playlist_folder(5)
+    assert res.get("ok") is True
+    expected = tmp_path / "MyFolder"
+    assert expected.exists()
+    assert opened["path"] == str(expected)
+
+
+def test_retry_failed_items_resets_and_requeues(api, tmp_path, monkeypatch):
+    started = {"n": 0}
+
+    def fake_start(self_locked=None):
+        started["n"] += 1
+
+    # patch the bound method behavior by patching the class method used
+    monkeypatch.setattr(web_api.Api, "_start_next_locked", lambda self: started.__setitem__("n", started["n"] + 1))
+
+    item = web_api._Item(
+        item_id=7,
+        url="https://yt/PL",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        group_id="pl-7",
+        playlist_folder="PL",
+        status="completed_with_errors",
+        status_text="Completed with errors",
+        errors=["boom"],
+        entries=[
+            {"index": 1, "title": "A", "status": "done", "filepath": "/tmp/a.mp4", "error": None, "percent": 100.0, "speed": "", "eta": "", "thumb_path": ""},
+            {"index": 2, "title": "B", "status": "failed", "filepath": "", "error": "boom", "percent": 10.0, "speed": "", "eta": "", "thumb_path": ""},
+        ],
+    )
+    with api.lock:
+        api.items.append(item)
+        api._item_by_id[7] = item
+        api._active_id = None
+
+    res = api.retry_failed_items(7)
+    assert res.get("ok") is True
+    assert res.get("retried") == 1
+    assert item.status == "queued"
+    assert item.errors == []
+    e2 = [e for e in item.entries if e["index"] == 2][0]
+    assert e2["status"] == "queued"
+    assert e2["error"] is None
+    # done entry untouched
+    e1 = [e for e in item.entries if e["index"] == 1][0]
+    assert e1["status"] == "done"
+    assert started["n"] == 1
+
+
+def test_retry_failed_items_errors_when_active_or_none(api, tmp_path, monkeypatch):
+    monkeypatch.setattr(web_api.Api, "_start_next_locked", lambda self: None)
+
+    active = web_api._Item(
+        item_id=8,
+        url="https://yt/PL",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        status="downloading",
+        entries=[{"index": 1, "status": "failed", "filepath": "", "error": "x"}],
+    )
+    nofail = web_api._Item(
+        item_id=9,
+        url="https://yt/PL",
+        quality="1080",
+        container="mp4",
+        save_dir=tmp_path,
+        mode="playlist",
+        is_playlist=True,
+        status="done",
+        entries=[{"index": 1, "status": "done", "filepath": "/tmp/a.mp4", "error": None}],
+    )
+    with api.lock:
+        for it in (active, nofail):
+            api.items.append(it)
+            api._item_by_id[it.item_id] = it
+        api._active_id = 8
+
+    r1 = api.retry_failed_items(8)
+    assert "error" in r1
+    with api.lock:
+        api._active_id = None
+    r2 = api.retry_failed_items(9)
+    assert "error" in r2
+    r3 = api.retry_failed_items(999)
+    assert "error" in r3

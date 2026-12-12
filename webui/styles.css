@@ -281,6 +281,14 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
 .mode-row .divider { width: 1px; height: 24px; background: var(--border); margin: 0 4px; }
 .mode-row input[type="number"] { width: 82px; padding: 7px 10px; }
 .mode-row.dimmed { opacity: 0.65; }
+.field-error {
+  width: 100%;
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+}
 
 /* ---------- Preview card ---------- */
 .preview { display: flex; gap: 16px; }
@@ -399,7 +407,120 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
 .pill.downloading, .pill.paused { color: var(--accent1); border-color: var(--accent1); }
 .pill.done, .pill.completed, .pill.completed_with_errors { color: var(--success); border-color: var(--success); }
 .pill.failed, .pill.cancelled { color: var(--danger); border-color: var(--danger); }
-.pill.queued { color: var(--dim); }
+.pill.queued, .pill.waiting { color: var(--dim); }
+.pill.waiting { text-transform: none; }
+
+/* ---------- Playlist folder cards ---------- */
+.playlist-folder-card {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.playlist-folder-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.folder-thumb, .playlist-thumb {
+  width: 132px; height: 74px;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--chip);
+  border: 1px solid var(--border);
+  position: relative;
+  object-fit: cover;
+}
+img.folder-thumb, img.playlist-thumb { display: block; }
+.playlist-folder-main { flex: 1; min-width: 0; }
+.playlist-folder-title {
+  font-weight: 700; font-size: 14px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.playlist-folder-meta {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+  color: var(--dim); font-size: 12px; margin-top: 2px;
+}
+.playlist-range-label { font-weight: 600; }
+.playlist-count-label { font-variant-numeric: tabular-nums; }
+.playlist-aggregate-progress, .folder-progress { margin-top: 8px; height: 8px; }
+.playlist-folder-actions {
+  display: flex; flex-direction: column; gap: 6px; flex: 0 0 auto;
+}
+.playlist-folder-actions .btn { padding: 5px 8px; font-size: 12.5px; }
+.playlist-chevron { flex: 0 0 auto; }
+.playlist-chevron svg { transition: transform 0.2s ease; }
+.playlist-folder-card.expanded .playlist-chevron svg,
+.playlist-folder-card.is-expanded .playlist-chevron svg,
+.playlist-chevron[aria-expanded="true"] svg { transform: rotate(180deg); }
+.playlist-chevron:focus-visible { outline: 2px solid var(--accent1); outline-offset: 2px; }
+.playlist-folder-body {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.playlist-folder-body[hidden] { display: none; }
+.playlist-entry-row {
+  display: grid;
+  grid-template-columns: 40px 96px 1fr auto;
+  align-items: center;
+  gap: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.entry-index-chip, .index-chip {
+  display: inline-flex; align-items: center; justify-content: center;
+  justify-self: center;
+  min-width: 38px; padding: 3px 6px;
+  border-radius: 999px;
+  background: var(--chip);
+  border: 1px solid var(--border);
+  color: var(--dim);
+  font-size: 12px; font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.entry-thumb {
+  width: 96px; height: 54px;
+  flex: none;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--chip);
+  border: 1px solid var(--border);
+  position: relative;
+  object-fit: cover;
+}
+img.entry-thumb { display: block; }
+.entry-main { min-width: 0; }
+.entry-title {
+  font-weight: 600; font-size: 13px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.entry-detail {
+  color: var(--dim); font-size: 12px; margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.entry-error, .error-text {
+  color: var(--danger); font-size: 12px; margin-top: 2px;
+  white-space: normal; word-break: break-word;
+}
+.entry-progress { margin-top: 6px; }
+.playlist-entry-row.waiting .entry-title { color: var(--dim); }
+.playlist-entry-row.waiting { background: var(--panel-2); }
+.playlist-empty-entries { padding: 4px 2px; }
+
+@media (max-width: 640px) {
+  .playlist-folder-header { flex-wrap: wrap; }
+  .folder-thumb, .playlist-thumb { width: 96px; height: 54px; }
+  .playlist-folder-actions { flex-direction: row; flex-wrap: wrap; }
+  .playlist-entry-row { grid-template-columns: 36px 64px 1fr; }
+  .entry-thumb { width: 64px; height: 36px; }
+  .playlist-entry-row .pill { grid-column: 3; justify-self: start; }
+}
 
 /* ---------- Settings ---------- */
 .dep-list { list-style: none; margin: 0 0 12px; padding: 0; }
@@ -537,61 +658,165 @@ input[type="checkbox"] { accent-color: #12c9d8; width: 16px; height: 16px; }
 .update-download .progress-track { background: var(--track); } /* reuses .progress-track / .progress-fill */
 .update-download .progress-fill.indeterminate {
   width: 100% !important;
-  animation: welcome-slide 1.2s ease-in-out infinite;
+  animation: progress-slide 1.2s ease-in-out infinite;
 }
 .update-download p { margin: 8px 0 0; min-height: 16px; }
 .update-download .err { color: var(--danger); }
 
-/* ---------- Welcome (first-run onboarding) modal ---------- */
-.welcome-modal { width: min(560px, 92vw); }
-.welcome-head h3 {
-  background: var(--accent-grad);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  font-size: 17px;
+/* ---------- Onboarding gate (mandatory first-run setup) ---------- */
+.app[inert],
+.app.onboarding-locked { pointer-events: none; }
+
+.onboarding-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  overflow-y: auto;
+  background: var(--bg-grad);
 }
-.welcome-body { padding: 14px 16px 6px; }
-.welcome-intro { margin: 0 0 12px; color: var(--text); }
-.welcome-checklist { margin-bottom: 4px; }
-.welcome-progress { margin: 12px 0 0; }
-.welcome-progress .progress-track { overflow: hidden; }
-.welcome-bar.indeterminate {
+.onboarding-panel {
+  width: min(620px, 100%);
+  max-height: 92vh;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  box-shadow: var(--shadow);
+  padding: 26px 30px 24px;
+  outline: none;
+}
+.onboarding-head { display: flex; align-items: flex-start; gap: 16px; }
+.onboarding-logo {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  background: var(--chip);
+  border: 1px solid var(--border);
+  color: var(--accent1);
+}
+.onboarding-logo svg { width: 26px; height: 26px; }
+.onboarding-head-text { min-width: 0; }
+.onboarding-head h1 {
+  margin: 0 0 6px;
+  font-size: 21px;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+}
+.onboarding-intro {
+  margin: 0;
+  max-width: 52ch;
+  color: var(--dim);
+  line-height: 1.5;
+}
+.onboarding-checklist {
+  list-style: none;
+  margin: 20px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--border);
+}
+.onboarding-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--border);
+}
+.onboarding-item-name { font-weight: 600; }
+.onboarding-item-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--dim);
+}
+.onboarding-item-state::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.onboarding-item-state[data-state="ready"] { color: var(--success); }
+.onboarding-item-state[data-state="missing"] { color: var(--warning); }
+.onboarding-item-state[data-state="installing"] { color: var(--accent1); }
+.onboarding-item-state[data-state="installing"]::before {
+  animation: onboarding-pulse 1.4s ease-in-out infinite;
+}
+@keyframes onboarding-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.72); }
+}
+.onboarding-progress { margin-top: 20px; }
+.onboarding-progress .progress-track { height: 8px; }
+.onboarding-bar.indeterminate {
   width: 100% !important;
-  animation: welcome-slide 1.2s ease-in-out infinite;
+  animation: progress-slide 1.2s ease-in-out infinite;
 }
-@keyframes welcome-slide {
+@keyframes progress-slide {
   0% { transform: translateX(-65%); }
   100% { transform: translateX(65%); }
 }
-.welcome-status {
+.onboarding-status {
   margin: 10px 0 0;
   min-height: 18px;
   color: var(--dim);
   font-size: 13px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.45;
 }
-.welcome-status.ok { color: var(--success); }
-.welcome-status.warn { color: var(--warning); }
-.welcome-status.err { color: var(--danger); }
-.welcome-log {
-  margin: 10px 0 0;
-  min-height: 40px;
-  max-height: 132px;
+.onboarding-status.ok { color: var(--success); }
+.onboarding-status.warn { color: var(--warning); }
+.onboarding-status.err { color: var(--danger); }
+.onboarding-log {
+  margin: 12px 0 0;
+  min-height: 54px;
+  max-height: 168px;
   overflow-y: auto;
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 8px 12px;
+  padding: 9px 12px;
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
   line-height: 1.4;
   white-space: pre-wrap;
   word-break: break-word;
 }
-.welcome-foot { gap: 10px; }
+.onboarding-error {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--danger);
+  border-radius: 10px;
+  background: var(--panel-2);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.onboarding-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+.onboarding-actions .btn { min-width: 120px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .onboarding-bar.indeterminate,
+  .update-download .progress-fill.indeterminate { animation: none; }
+  .onboarding-item-state[data-state="installing"]::before { animation: none; }
+  .progress-fill { transition: none; }
+  .playlist-chevron svg { transition: none; }
+}
 
 /* ---------- Status bar ---------- */
 .statusbar {

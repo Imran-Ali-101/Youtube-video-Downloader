@@ -16,9 +16,58 @@ from app_paths import bin_dir, libs_dir, subprocess_no_window
 
 YTDLP_URLS = {
     "Windows": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
-    "Linux": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
+    # Standalone x86_64 build. Use ytdlp_url() to resolve per-architecture URLs.
+    "Linux": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux",
     "Darwin": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp",
 }
+
+YTDLP_LINUX_AARCH64_URL = (
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
+)
+
+# JavaScript runtimes accepted by yt-dlp's --js-runtimes flag, in preference order.
+# deno is yt-dlp's default; node must be enabled explicitly.
+JS_RUNTIME_NAMES = ("deno", "node", "bun", "qjs")
+
+DENO_URL_TEMPLATE = "https://github.com/denoland/deno/releases/latest/download/{asset}"
+
+
+def js_runtime_url(system: str | None = None, machine: str | None = None) -> str | None:
+    """Return the download URL for deno on system, architecture-aware."""
+    if system is None:
+        system = platform.system()
+    if system not in ("Windows", "Linux"):
+        return None
+    if machine is None:
+        machine = platform.machine()
+    is_arm = (machine or "").lower() in {"aarch64", "arm64"}
+    if system == "Windows":
+        asset = (
+            "deno-aarch64-pc-windows-msvc.zip"
+            if is_arm
+            else "deno-x86_64-pc-windows-msvc.zip"
+        )
+    else:
+        asset = (
+            "deno-aarch64-unknown-linux-gnu.zip"
+            if is_arm
+            else "deno-x86_64-unknown-linux-gnu.zip"
+        )
+    return DENO_URL_TEMPLATE.format(asset=asset)
+
+
+def ytdlp_url(system: str | None = None, machine: str | None = None) -> str | None:
+    """Return the download URL for yt-dlp on system, architecture-aware on Linux."""
+    if system is None:
+        system = platform.system()
+    if system == "Linux":
+        if machine is None:
+            machine = platform.machine()
+        if (machine or "").lower() in {"aarch64", "arm64"}:
+            return YTDLP_LINUX_AARCH64_URL
+        return YTDLP_URLS["Linux"]
+    return YTDLP_URLS.get(system)
+
 
 FFMPEG_LINUX_URL_TEMPLATE = (
     "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"
@@ -77,10 +126,19 @@ class DependencyReport:
     ffmpeg: DepStatus
     ytdlp: DepStatus
     webview: DepStatus = field(default_factory=lambda: DepStatus("webview", True, detail=""))
+    js_runtime: DepStatus = field(
+        default_factory=lambda: DepStatus("js-runtime", False, detail="Not checked")
+    )
 
     @property
     def ready(self) -> bool:
-        return self.python.found and self.ffmpeg.found and self.ytdlp.found and self.webview.found
+        return (
+            self.python.found
+            and self.ffmpeg.found
+            and self.ytdlp.found
+            and self.webview.found
+            and self.js_runtime.found
+        )
 
 
 def is_frozen() -> bool:
@@ -134,6 +192,42 @@ def ytdlp_command() -> list[str] | None:
     # 3. Python module (only when not frozen)
     if not is_frozen() and importlib.util.find_spec("yt_dlp") is not None:
         return [sys.executable, "-m", "yt_dlp"]
+
+    return None
+
+
+def find_js_runtime() -> str | None:
+    """Return a yt-dlp --js-runtimes value (name:/abs/path), or None. Never raises."""
+    try:
+        windows = platform.system() == "Windows"
+    except Exception:
+        windows = False
+
+    suffixes = ("", ".exe") if windows else ("",)
+
+    try:
+        managed_dir: Path | None = bin_dir()
+    except Exception:
+        managed_dir = None
+
+    for name in JS_RUNTIME_NAMES:
+        # 1. Managed bin dir (bundled runtime)
+        if managed_dir is not None:
+            for suffix in suffixes:
+                candidate = managed_dir / f"{name}{suffix}"
+                try:
+                    if candidate.exists():
+                        return f"{name}:{os.path.abspath(str(candidate))}"
+                except Exception:
+                    pass
+
+        # 2. PATH
+        try:
+            which = shutil.which(name)
+        except Exception:
+            which = None
+        if which:
+            return f"{name}:{os.path.abspath(str(which))}"
 
     return None
 
@@ -880,6 +974,24 @@ def check_dependencies() -> DependencyReport:
     except Exception as exc:
         ytdlp_status = DepStatus(name="yt-dlp", found=False, detail=str(exc))
 
+    # JavaScript runtime (deno/node/bun/qjs)
+    try:
+        js_value = find_js_runtime()
+        js_path: str | None = None
+        js_version: str | None = None
+        if js_value:
+            # Split on the first ":" only, so Windows paths keep their drive letter.
+            _js_name, _sep, js_path = js_value.partition(":")
+            if not js_path:
+                js_path = None
+            else:
+                js_version = _run_version([js_path, "--version"], timeout=5)
+        js_found = js_value is not None and js_version is not None
+        js_detail = js_path if js_path else "Not found"
+        js_status = DepStatus("js-runtime", js_found, js_detail, js_path, js_version)
+    except Exception as exc:
+        js_status = DepStatus(name="js-runtime", found=False, detail=str(exc))
+
     # webview
     try:
         webview_found = webview_available()
@@ -913,6 +1025,7 @@ def check_dependencies() -> DependencyReport:
         ffmpeg=ffmpeg_status,
         ytdlp=ytdlp_status,
         webview=webview_status,
+        js_runtime=js_status,
     )
 
 
@@ -922,7 +1035,7 @@ def install_ytdlp(
 ) -> Path:
     """Download and install yt-dlp into the managed bin directory."""
     system = platform.system()
-    url = YTDLP_URLS.get(system)
+    url = ytdlp_url(system)
     if not url:
         raise RuntimeError(
             "Unsupported platform. Please download yt-dlp manually and place it in the StreamGet bin directory."
@@ -1019,6 +1132,85 @@ def install_ffmpeg(
         on_progress(100, "ffmpeg installed successfully.")
 
     return ffmpeg_exe
+
+
+def install_js_runtime(
+    on_progress: ProgressCb | None = None,
+    cancel: Callable[[], bool] | None = None,
+) -> Path:
+    """Download and install deno into the managed bin directory."""
+    system = platform.system()
+    bindir = bin_dir()
+    target = bindir / ("deno.exe" if system == "Windows" else "deno")
+
+    if target.exists() and _run_version([str(target), "--version"]) is not None:
+        return target
+
+    url = js_runtime_url()
+    if not url:
+        raise RuntimeError(
+            "Unsupported platform. Please install a JavaScript runtime (deno or node) manually and put it on PATH."
+        )
+
+    archive_name = os.path.basename(url.split("?")[0]) or "deno.zip"
+    archive_path = bindir / archive_name
+    tmp_archive = Path(str(archive_path) + ".part")
+
+    try:
+        if on_progress:
+            on_progress(None, "Downloading JavaScript runtime (deno)...")
+        _download(url, tmp_archive, on_progress, cancel)
+        os.replace(tmp_archive, archive_path)
+
+        if on_progress:
+            on_progress(None, "Extracting deno...")
+        # Extract only the deno executable, traversal-safe: members are
+        # matched by basename and only ever written to target under bindir.
+        dest_resolved = bindir.resolve()
+        with zipfile.ZipFile(archive_path) as zf:
+            for member in zf.namelist():
+                if member.endswith("/"):
+                    continue
+                basename = os.path.basename(member)
+                if basename not in {"deno", "deno.exe"}:
+                    continue
+                safe_target = bindir / basename
+                try:
+                    if not safe_target.resolve().is_relative_to(dest_resolved):
+                        continue
+                except Exception:
+                    if safe_target.parent.resolve() != dest_resolved:
+                        continue
+                with zf.open(member) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+
+        if system != "Windows" and target.exists():
+            try:
+                target.chmod(0o755)
+            except Exception:
+                pass
+    finally:
+        # Clean up archive (and any leftover partial download).
+        try:
+            archive_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            tmp_archive.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    if _run_version([str(target), "--version"]) is None:
+        try:
+            target.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise RuntimeError("Deno installation verification failed.")
+
+    if on_progress:
+        on_progress(100, "JavaScript runtime installed.")
+
+    return target
 
 
 def install_missing(

@@ -29,7 +29,9 @@ from app_paths import (
     update_config,
 )
 from deps import (
+    DENO_URL_TEMPLATE,
     FFMPEG_URLS,
+    JS_RUNTIME_NAMES,
     YTDLP_URLS,
     DependencyReport,
     DepStatus,
@@ -46,13 +48,17 @@ from deps import (
     ffmpeg_linux_arch,
     ffmpeg_url,
     find_ffmpeg,
+    find_js_runtime,
     install_ffmpeg,
+    install_js_runtime,
     install_missing,
     install_webview_stack,
     install_ytdlp,
     is_frozen,
+    js_runtime_url,
     webview_available,
     ytdlp_command,
+    ytdlp_url,
 )
 
 
@@ -249,6 +255,7 @@ def test_check_dependencies_shape_and_never_raises(tmp_path: Path) -> None:
     assert isinstance(report.ffmpeg, DepStatus)
     assert isinstance(report.ytdlp, DepStatus)
     assert isinstance(report.webview, DepStatus)
+    assert isinstance(report.js_runtime, DepStatus)
     assert report.python.found is True
     # ready is a bool property
     assert isinstance(report.ready, bool)
@@ -1035,3 +1042,365 @@ def test_download_reports_progress_every_1_percent(tmp_path: Path, monkeypatch) 
     # Final call is the completion line.
     assert calls[-1][0] == 100
     assert calls[-1][1].startswith("Download complete:")
+
+
+# ---------------------------------------------------------------------------
+# yt-dlp asset resolution
+# ---------------------------------------------------------------------------
+
+
+def test_ytdlp_url_linux_arch_mapping() -> None:
+    x86_64_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+    aarch64_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
+
+    assert YTDLP_URLS["Linux"] == x86_64_url
+    assert ytdlp_url("Linux", "x86_64") == x86_64_url
+    assert ytdlp_url("Linux", "amd64") == x86_64_url
+    assert ytdlp_url("Linux", "i686") == x86_64_url
+    assert ytdlp_url("Linux", "aarch64") == aarch64_url
+    assert ytdlp_url("Linux", "arm64") == aarch64_url
+    # platform.machine() casing varies between platforms
+    assert ytdlp_url("Linux", "AARCH64") == aarch64_url
+
+    # platform.machine() is used when no machine is passed.
+    with patch("deps.platform.machine", return_value="aarch64"):
+        assert ytdlp_url("Linux") == aarch64_url
+    with patch("deps.platform.machine", return_value="x86_64"):
+        assert ytdlp_url("Linux") == x86_64_url
+
+    # Other platforms keep their existing assets.
+    assert ytdlp_url("Windows") == YTDLP_URLS["Windows"]
+    assert ytdlp_url("Windows").endswith("yt-dlp.exe")
+    assert ytdlp_url("Darwin") == YTDLP_URLS["Darwin"]
+    assert ytdlp_url("Plan9") is None
+
+    # platform.system() is used when no system is passed.
+    with patch("deps.platform.system", return_value="Plan9"):
+        assert ytdlp_url() is None
+
+
+def test_install_ytdlp_uses_aarch64_asset_on_aarch64(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    seen: dict[str, str] = {}
+
+    def fake_download(url, dest_tmp, on_progress=None, cancel=None) -> None:
+        seen["url"] = url
+        dest_tmp.write_bytes(b"fake binary")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.platform.machine", return_value="aarch64"):
+                with patch("deps._download", side_effect=fake_download):
+                    with patch("deps._run_version", return_value="2026.01.01"):
+                        target = install_ytdlp()
+
+    assert seen["url"] == (
+        "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64"
+    )
+    # Managed file name stays extension-less on Linux (ytdlp_command() relies on it).
+    assert target == app_dir / "bin" / "yt-dlp"
+    assert target.exists()
+
+
+# ---------------------------------------------------------------------------
+# JavaScript runtime detection
+# ---------------------------------------------------------------------------
+
+
+def test_js_runtime_names_preference_order() -> None:
+    assert JS_RUNTIME_NAMES == ("deno", "node", "bun", "qjs")
+
+
+def test_find_js_runtime_managed_bin_wins_over_path(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    managed = app_dir / "bin" / "node"
+    managed.write_text("fake", encoding="utf-8")
+
+    def fake_which(name: str) -> str | None:
+        # Only node exists on PATH, and the managed copy must still be preferred.
+        return "/usr/bin/node" if name == "node" else None
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.shutil.which", side_effect=fake_which):
+                found = find_js_runtime()
+
+    assert found == f"node:{os.path.abspath(str(managed))}"
+
+
+def test_find_js_runtime_prefers_deno_over_node(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+
+    def fake_which(name: str) -> str | None:
+        return f"/usr/bin/{name}"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.shutil.which", side_effect=fake_which):
+                found = find_js_runtime()
+
+    assert found == "deno:/usr/bin/deno"
+
+
+def test_find_js_runtime_path_fallback(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+
+    def fake_which(name: str) -> str | None:
+        return "/opt/nodejs/bin/node" if name == "node" else None
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.shutil.which", side_effect=fake_which):
+                found = find_js_runtime()
+
+    assert found == "node:/opt/nodejs/bin/node"
+
+
+def test_find_js_runtime_none_when_missing(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.shutil.which", return_value=None):
+                assert find_js_runtime() is None
+
+
+def test_find_js_runtime_result_shape(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.shutil.which", return_value="node"):
+                found = find_js_runtime()
+
+    assert found is not None
+    name, _, path = found.partition(":")
+    assert name in JS_RUNTIME_NAMES
+    assert os.path.isabs(path)
+
+
+def test_find_js_runtime_uses_exe_suffix_on_windows(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    managed = app_dir / "bin" / "deno.exe"
+    managed.write_text("fake", encoding="utf-8")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Windows"):
+            with patch("deps.shutil.which", return_value=None):
+                found = find_js_runtime()
+
+    assert found == f"deno:{os.path.abspath(str(managed))}"
+
+
+def test_find_js_runtime_never_raises(tmp_path: Path) -> None:
+    with patch("app_paths.app_data_dir", side_effect=RuntimeError("no app dir")):
+        with patch("deps.platform.system", side_effect=RuntimeError("boom")):
+            with patch("deps.shutil.which", side_effect=RuntimeError("boom2")):
+                assert find_js_runtime() is None
+
+
+# ---------------------------------------------------------------------------
+# Deno download URL and managed installation
+# ---------------------------------------------------------------------------
+
+
+def test_js_runtime_url_assets() -> None:
+    def url(asset: str) -> str:
+        return DENO_URL_TEMPLATE.format(asset=asset)
+
+    # Windows
+    assert js_runtime_url("Windows", "x86_64") == url("deno-x86_64-pc-windows-msvc.zip")
+    assert js_runtime_url("Windows", "amd64") == url("deno-x86_64-pc-windows-msvc.zip")
+    assert js_runtime_url("Windows", "AMD64") == url("deno-x86_64-pc-windows-msvc.zip")
+    assert js_runtime_url("Windows", "aarch64") == url("deno-aarch64-pc-windows-msvc.zip")
+    assert js_runtime_url("Windows", "arm64") == url("deno-aarch64-pc-windows-msvc.zip")
+    assert js_runtime_url("Windows", "ARM64") == url("deno-aarch64-pc-windows-msvc.zip")
+
+    # Linux
+    assert js_runtime_url("Linux", "x86_64") == url("deno-x86_64-unknown-linux-gnu.zip")
+    assert js_runtime_url("Linux", "amd64") == url("deno-x86_64-unknown-linux-gnu.zip")
+    assert js_runtime_url("Linux", "riscv64") == url("deno-x86_64-unknown-linux-gnu.zip")
+    assert js_runtime_url("Linux", "aarch64") == url("deno-aarch64-unknown-linux-gnu.zip")
+    assert js_runtime_url("Linux", "arm64") == url("deno-aarch64-unknown-linux-gnu.zip")
+    assert js_runtime_url("Linux", "AARCH64") == url("deno-aarch64-unknown-linux-gnu.zip")
+
+    # Unsupported systems
+    assert js_runtime_url("Darwin", "x86_64") is None
+    assert js_runtime_url("Plan9") is None
+
+    # Defaults come from platform.system() / platform.machine().
+    with patch("deps.platform.machine", return_value="aarch64"):
+        assert js_runtime_url("Linux") == url("deno-aarch64-unknown-linux-gnu.zip")
+        assert js_runtime_url("Windows") == url("deno-aarch64-pc-windows-msvc.zip")
+    with patch("deps.platform.system", return_value="Linux"):
+        with patch("deps.platform.machine", return_value="x86_64"):
+            assert js_runtime_url() == url("deno-x86_64-unknown-linux-gnu.zip")
+    with patch("deps.platform.system", return_value="Darwin"):
+        assert js_runtime_url() is None
+
+
+def test_install_js_runtime_already_installed_fast_path(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    target = app_dir / "bin" / "deno"
+    target.write_bytes(b"fake-deno")
+
+    def fail_download(*args, **kwargs):
+        raise AssertionError("download should not be called when deno is already installed")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps._run_version", return_value="deno 2.0.0"):
+                with patch("deps._download", side_effect=fail_download):
+                    result = install_js_runtime()
+
+    assert result == target
+    assert result.read_bytes() == b"fake-deno"
+
+
+def test_install_js_runtime_fresh_install(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    bindir = app_dir / "bin"
+    bindir.mkdir(parents=True)
+    seen: dict[str, str] = {}
+    progress: list[tuple[int | None, str]] = []
+
+    def fake_download(url, dest_tmp, on_progress=None, cancel=None) -> None:
+        seen["url"] = url
+        with zipfile.ZipFile(dest_tmp, "w") as zf:
+            zf.writestr("deno", b"fake-deno")
+            zf.writestr("../evil", b"evil")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.platform.machine", return_value="x86_64"):
+                with patch("deps._download", side_effect=fake_download):
+                    with patch("deps._run_version", return_value="deno 2.0.0"):
+                        result = install_js_runtime(
+                            on_progress=lambda pct, msg: progress.append((pct, msg))
+                        )
+
+    assert seen["url"] == DENO_URL_TEMPLATE.format(
+        asset="deno-x86_64-unknown-linux-gnu.zip"
+    )
+    assert result == bindir / "deno"
+    assert result.read_bytes() == b"fake-deno"
+    # Traversal member must not be written outside (or inside) bin.
+    assert not (app_dir / "evil").exists()
+    assert not (tmp_path / "evil").exists()
+    assert not (bindir / "evil").exists()
+    # No partial archive/binary left behind besides the installed deno.
+    assert [p.name for p in bindir.iterdir()] == ["deno"]
+    # Final progress call reports completion.
+    assert progress[-1] == (100, "JavaScript runtime installed.")
+
+
+def test_install_js_runtime_verification_failure_unlinks_target(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    bindir = app_dir / "bin"
+    bindir.mkdir(parents=True)
+
+    def fake_download(url, dest_tmp, on_progress=None, cancel=None) -> None:
+        with zipfile.ZipFile(dest_tmp, "w") as zf:
+            zf.writestr("deno", b"not-a-real-deno")
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Linux"):
+            with patch("deps.platform.machine", return_value="x86_64"):
+                with patch("deps._download", side_effect=fake_download):
+                    with patch("deps._run_version", return_value=None):
+                        with pytest.raises(RuntimeError, match="Deno installation verification failed"):
+                            install_js_runtime()
+
+    assert not (bindir / "deno").exists()
+    # No partial archive left behind.
+    assert list(bindir.iterdir()) == []
+
+
+def test_install_js_runtime_unsupported_platform_raises(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.platform.system", return_value="Darwin"):
+            with pytest.raises(RuntimeError, match="Unsupported platform"):
+                install_js_runtime()
+
+
+def test_check_dependencies_js_runtime_found_and_ready(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    fake_ffmpeg = tmp_path / "bin" / "ffmpeg"
+    fake_ffmpeg.parent.mkdir(parents=True, exist_ok=True)
+    fake_ffmpeg.write_text("fake", encoding="utf-8")
+    fake_ytdlp = tmp_path / "bin" / "yt-dlp"
+    fake_ytdlp.write_text("fake", encoding="utf-8")
+
+    def fake_version(cmd, timeout=5.0):
+        exe = str(cmd[0]).lower()
+        if exe.endswith("node") or exe.endswith("deno"):
+            return "v20.0.0"
+        if "ffmpeg" in exe:
+            return "ffmpeg version 6.0"
+        return "2026.01.01"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.find_ffmpeg", return_value=fake_ffmpeg):
+            with patch("deps.ytdlp_command", return_value=[str(fake_ytdlp)]):
+                with patch("deps.find_js_runtime", return_value="node:/usr/bin/node"):
+                    with patch("deps._run_version", side_effect=fake_version):
+                        with patch("deps.webview_available", return_value=True):
+                            report = check_dependencies()
+
+    assert report.js_runtime.found is True
+    assert report.js_runtime.path == "/usr/bin/node"
+    assert report.js_runtime.version == "v20.0.0"
+    assert report.js_runtime.detail == "/usr/bin/node"
+    assert report.ready is True
+
+
+def test_check_dependencies_js_runtime_probe_failure_not_ready(tmp_path: Path) -> None:
+    app_dir = tmp_path / "app"
+    (app_dir / "bin").mkdir(parents=True)
+    fake_ffmpeg = tmp_path / "bin" / "ffmpeg"
+    fake_ffmpeg.parent.mkdir(parents=True, exist_ok=True)
+    fake_ffmpeg.write_text("fake", encoding="utf-8")
+    fake_ytdlp = tmp_path / "bin" / "yt-dlp"
+    fake_ytdlp.write_text("fake", encoding="utf-8")
+    windows_node = r"C:\Tools\node.exe"
+
+    def fake_version(cmd, timeout=5.0):
+        if str(cmd[0]) == windows_node:
+            return None
+        exe = str(cmd[0]).lower()
+        if "ffmpeg" in exe:
+            return "ffmpeg version 6.0"
+        return "2026.01.01"
+
+    with patch("app_paths.app_data_dir", return_value=app_dir):
+        with patch("deps.find_ffmpeg", return_value=fake_ffmpeg):
+            with patch("deps.ytdlp_command", return_value=[str(fake_ytdlp)]):
+                with patch(
+                    "deps.find_js_runtime", return_value=f"node:{windows_node}"
+                ):
+                    with patch("deps._run_version", side_effect=fake_version):
+                        with patch("deps.webview_available", return_value=True):
+                            report = check_dependencies()
+
+    # Windows drive letter survives splitting on the first colon.
+    assert report.js_runtime.path == windows_node
+    assert report.js_runtime.detail == windows_node
+    assert report.js_runtime.version is None
+    assert report.js_runtime.found is False
+    # Everything else is found, so js_runtime alone keeps ready False.
+    assert report.ffmpeg.found is True
+    assert report.ytdlp.found is True
+    assert report.webview.found is True
+    assert report.ready is False
+

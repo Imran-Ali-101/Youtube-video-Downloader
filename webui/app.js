@@ -60,16 +60,23 @@ let consoleBusy = false;
 let consolePollUntil = 0;
 let advancedBusy = false;
 let consoleDemoCleared = false;
-let welcomeShown = false;
-let welcomeOpen = false;
-let welcomeInstallStarted = false;
-let welcomeStartError = "";
-let welcomeLastMessage = "";
-let welcomeLogLines = [];
+let onboardingOpen = false;
+let onboardingInstallStarted = false;
+let onboardingFinished = false;
+let onboardingStartError = "";
+let onboardingLastMessage = "";
+let onboardingLogLines = [];
+let onboardingLogOffset = 0;
+let onboardingLogBusy = false;
 let lastInstallMessage = "";
 const thumbCache = new Map();
 const thumbPending = new Set();
 let lastSigs = {};
+/* Expanded playlist folder cards, keyed by group id, so the periodic
+   re-renders never collapse a card the user opened. */
+const expandedPlaylistGroups = new Set();
+let playlistSigCache = null;
+let playlistVolatileSigCache = "";
 
 function api() {
   return window.pywebview && window.pywebview.api ? window.pywebview.api : null;
@@ -124,20 +131,69 @@ function demoSnapshot() {
         date_label: "09 Dec 2026 19:04", save_dir: "/home/user/Videos",
       },
       {
-        id: 4, url: "https://www.youtube.com/playlist?list=PLdemo", title: "Finished demo video",
-        is_playlist: true, quality: "1080", container: "mp4", status: "done",
+        id: 4, url: "https://www.youtube.com/watch?v=demoFinished", title: "Finished demo video",
+        is_playlist: false, quality: "1080", container: "mp4", status: "done",
         status_text: "Finished demo video.mp4", percent: 100, speed: "", eta: "",
         remaining: "Finished demo video.mp4", files: ["/home/user/Videos/Finished demo video.mp4"],
         errors: [], added_at: "2026-12-09T18:40:00", thumb_path: "",
         date_label: "09 Dec 2026 18:40", save_dir: "/home/user/Videos",
       },
+      {
+        id: 5, url: "https://www.youtube.com/playlist?list=PLdemoPlaylist", title: "Lo-fi beats playlist",
+        is_playlist: true, quality: "1080", container: "mp4", status: "downloading",
+        status_text: "Downloading playlist", percent: 45, speed: "1.2 MiB/s", eta: "00:36",
+        remaining: "", files: ["/home/user/Videos/Lo-fi beats playlist/Second playlist video.mp4"],
+        errors: [], added_at: "2026-12-09T19:06:00", thumb_path: "",
+        date_label: "09 Dec 2026 19:06", save_dir: "/home/user/Videos/Lo-fi beats playlist",
+        group_id: "demo-playlist-group",
+        playlist_folder: "/home/user/Videos/Lo-fi beats playlist",
+        playlist_start: 2, playlist_end: 4, playlist_index: 3, playlist_count: 3,
+        done_count: 1, total_count: 3,
+        entries: [
+          {
+            index: 2, title: "First playlist video", status: "done", percent: 100,
+            speed: "", eta: "", filepath: "/home/user/Videos/Lo-fi beats playlist/First playlist video.mp4",
+            error: null, thumb_path: "",
+          },
+          {
+            index: 3, title: "Second playlist video", status: "downloading", percent: 45,
+            speed: "1.2 MiB/s", eta: "00:12", filepath: "",
+            error: null, thumb_path: "",
+          },
+          {
+            index: 4, title: "Third playlist video", status: "failed", percent: 0,
+            speed: "", eta: "", filepath: "",
+            error: "Network error: connection reset while downloading.", thumb_path: "",
+          },
+        ],
+      },
     ],
     history: [
       {
-        url: "https://www.youtube.com/watch?v=demo3", title: "Finished demo video",
-        filepath: "/home/user/Videos/Finished demo video.mp4", quality: "1080",
-        status: "completed", size_bytes: 157286400,
-        downloaded_at: "2026-12-09T18:41:00+00:00", thumb_path: "", is_playlist: true,
+        url: "https://www.youtube.com/playlist?list=PLdemoHistory", title: "Archived demo playlist",
+        status: "completed", is_playlist: true, group_id: "demo-history-group",
+        playlist_folder: "/home/user/Videos/Archived demo playlist",
+        filepath: "/home/user/Videos/Archived demo playlist", quality: "1080",
+        files: [
+          "/home/user/Videos/Archived demo playlist/Old playlist video one.mp4",
+          "/home/user/Videos/Archived demo playlist/Old playlist video two.mp4",
+        ],
+        entries: [
+          {
+            index: 1, title: "Old playlist video one", status: "done", percent: 100,
+            speed: "", eta: "",
+            filepath: "/home/user/Videos/Archived demo playlist/Old playlist video one.mp4",
+            error: null, thumb_path: "",
+          },
+          {
+            index: 2, title: "Old playlist video two", status: "done", percent: 100,
+            speed: "", eta: "",
+            filepath: "/home/user/Videos/Archived demo playlist/Old playlist video two.mp4",
+            error: null, thumb_path: "",
+          },
+        ],
+        playlist_start: null, playlist_end: null, size_bytes: 209715200,
+        downloaded_at: "2026-12-09T18:41:00+00:00", thumb_path: "",
       },
       {
         url: "https://www.youtube.com/watch?v=demo4", title: "An older completed download",
@@ -146,18 +202,20 @@ function demoSnapshot() {
         downloaded_at: "2026-12-08T10:24:00+00:00", thumb_path: "", is_playlist: false,
       },
     ],
+    requirements: { ready: true, missing: [], checking: false },
+    onboarding: { open: false, installing: false, error: null },
     install: { running: false, percent: null, message: "", error: null, done: false },
     install_state: { running: false, percent: 100, message: "All tools ready.", error: null, done: true },
-    install_console: { running: true, command: "winget install --id Python.Python.3.12 ...", done: false, error: null },
+    install_console: { running: false, command: "", done: true, error: null },
     console_demo_lines: [
-      "$ winget install --id Python.Python.3.12 --exact --silent",
-      "Found Python 3.12 [Python.Python.3.12] Version 3.12.8",
-      "Downloading https://www.python.org/ftp/python/3.12.8/python-3.12.8-amd64.exe ...",
+      "$ streamget --install-tools",
+      "yt-dlp: up to date",
+      "ffmpeg: up to date",
     ],
     update: { available: true, checking: false, current: "3.0.0", latest: "3.1.0", url: "https://github.com/Imran-Ali-101/Youtube-video-Downloader/releases/latest", notes: "## StreamGet v3.1.0\n- Added update checker\n- Install to Windows apps list", assets: ["StreamGet.exe", "StreamGet_Linux.deb"], error: null, download: { running: false, percent: null, message: "", done: false, error: null, path: "", restart_required: false } },
     install_info: { platform: "win32", installed: true, can_install: true, location: "C:\\Users\\Demo\\AppData\\Local\\Programs\\StreamGet", running_from: "C:\\Users\\Demo\\Downloads\\StreamGet.exe" },
     webview2: null,
-    counts: { active: 2, completed: 1, failed: 0, queued: 1 },
+    counts: { active: 2, completed: 1, failed: 0, queued: 1, playlists: 2 },
   };
 }
 
@@ -335,14 +393,31 @@ function pill(status, label) {
   return `<span class="pill ${esc(status)}">${esc(label)}</span>`;
 }
 
+/* Backend statuses with a dedicated label. "waiting" is a neutral paused
+   state used while required tools are unavailable; never render it as failed. */
+const STATUS_LABELS = { waiting: "Waiting for tools" };
+
+function statusLabel(status) {
+  const key = String(status || "");
+  return STATUS_LABELS[key] || key;
+}
+
+function statusTextFor(it) {
+  const text = displayValue(it && it.status_text);
+  return text || statusLabel(it && it.status);
+}
+
 function isPlaylistEntry(entry) {
   return Boolean(entry.is_playlist || /[?&]list=/.test(String(entry.url || "")));
 }
 
 function rowStatusClass(it) {
-  return it.status === "done" ? "ok" :
-    it.status === "failed" || it.status === "cancelled" ? "err" :
-    it.status === "completed_with_errors" ? "warn" : "";
+  const status = String((it && it.status) || "");
+  if (status === "done") return "ok";
+  if (status === "failed" || status === "cancelled") return "err";
+  if (status === "completed_with_errors") return "warn";
+  if (status === "waiting" || status === "queued" || status === "paused") return "";
+  return "";
 }
 
 function itemRowHTML(it) {
@@ -374,7 +449,7 @@ function itemRowHTML(it) {
     <div class="row-main">
       <div class="row-title" title="${esc(title)}">${esc(title)}</div>
       <div class="row-meta">${esc(meta)}</div>
-      <div class="row-status ${statusClass}">${esc(it.status_text || it.status)} ${pill(it.status, it.status)}</div>
+      <div class="row-status ${statusClass}">${esc(statusTextFor(it))} ${pill(it.status, statusLabel(it.status))}</div>
       ${remainingLine}
       <div class="row-progress progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
     </div>
@@ -388,20 +463,197 @@ function historyRowHTML(entry) {
   const meta = `${dateText} · ${qualityLabel(entry.quality)} · ${entry.status || ""} · ${fmtSizeMiB(entry.size_bytes)}`;
   const filepath = String(entry.filepath || "");
   const folder = parentOf(filepath);
-  const statusClass = String(entry.status || "").startsWith("completed") ? "ok" : "err";
+  const statusClass = String(entry.status || "").startsWith("completed") ? "ok" : entry.status === "waiting" ? "" : "err";
+  const entryLabel = statusLabel(entry.status) || "completed";
   return `
   <div class="row">
     ${thumbHTML(entry.thumb_path || "", "row-thumb")}
     <div class="row-main">
       <div class="row-title" title="${esc(title)}">${esc(title)}</div>
       <div class="row-meta">${esc(meta)}</div>
-      <div class="row-status ${statusClass}">${pill(entry.status || "", entry.status || "completed")}</div>
+      <div class="row-status ${statusClass}">${pill(entry.status || "", entryLabel)}</div>
     </div>
     <div class="row-actions">
       <button class="btn btn-ghost btn-sm" type="button" data-action="hist-open-file" data-path="${esc(filepath)}">Open file</button>
       <button class="btn btn-ghost btn-sm" type="button" data-action="hist-open-folder" data-folder="${esc(folder)}">Open folder</button>
     </div>
   </div>`;
+}
+
+/* ---------------- Playlist folder cards ----------------
+   One expandable folder card per playlist: a queue item (snapshot.items)
+   or one grouped history entry (snapshot.history). The backend may omit
+   the playlist fields on older builds, so every accessor below defaults
+   defensively instead of crashing on missing keys. */
+
+function playlistGroupKey(source, kind) {
+  const obj = source || {};
+  if (obj.group_id) return String(obj.group_id);
+  if (kind === "queue" && obj.id != null) return String(obj.id);
+  return String(obj.url || obj.filepath || obj.title || "");
+}
+
+function playlistRangeLabel(obj) {
+  const start = obj ? obj.playlist_start : null;
+  const end = obj ? obj.playlist_end : null;
+  if (start == null && end == null) return "All items";
+  if (start != null && end != null) return `Items ${start}-${end}`;
+  if (start != null) return `Items ${start}+`;
+  return `Items 1-${end}`;
+}
+
+function playlistEntriesOf(source, kind) {
+  const obj = source || {};
+  if (Array.isArray(obj.entries) && obj.entries.length) return obj.entries;
+  /* Legacy snapshots carry only files[]: synthesize one done entry per file. */
+  if (Array.isArray(obj.files) && obj.files.length) {
+    return obj.files.map((filepath, idx) => ({
+      index: idx + 1,
+      title: String(filepath).split(/[\\/]/).pop() || "",
+      status: "done", percent: 100, speed: "", eta: "",
+      filepath: String(filepath || ""), error: null,
+      thumb_path: obj.thumb_path || "",
+    }));
+  }
+  return Array.isArray(obj.entries) ? obj.entries : [];
+}
+
+function playlistDoneTotal(source, kind, entries) {
+  const obj = source || {};
+  const list = Array.isArray(entries) ? entries : [];
+  let done = 0;
+  let total = 0;
+  if (kind === "history") {
+    const files = Array.isArray(obj.files) ? obj.files : [];
+    total = list.length || files.length ||
+      (typeof obj.total_count === "number" ? obj.total_count : 0);
+    done = files.length ||
+      list.filter((e) => e.status === "done" || e.status === "completed").length;
+    if (!done && total && String(obj.status || "").startsWith("completed")) done = total;
+  } else {
+    total = typeof obj.total_count === "number" ? obj.total_count :
+      (typeof obj.playlist_count === "number" ? obj.playlist_count : list.length);
+    done = typeof obj.done_count === "number" ? obj.done_count :
+      list.filter((e) => e.status === "done" || e.status === "completed").length;
+  }
+  if (total > 0) done = Math.max(0, Math.min(total, done));
+  return { done, total };
+}
+
+function playlistAggregatePercent(source, kind, entries, done, total) {
+  const status = String((source && source.status) || "");
+  let agg = total > 0 ? (done / total) * 100 : 0;
+  const active = status === "downloading" || status === "paused";
+  /* While active, average the entry percents so the bar moves within the
+     in-progress video instead of only jumping between finished ones. */
+  if (active && Array.isArray(entries) && entries.length) {
+    const sum = entries.reduce((acc, e) => {
+      if (e.status === "done" || e.status === "completed") return acc + 100;
+      if (e.status === "downloading") {
+        return acc + (e.percent == null ? 0 : Math.max(0, Math.min(100, Number(e.percent) || 0)));
+      }
+      return acc;
+    }, 0);
+    agg = sum / entries.length;
+  }
+  return Math.max(0, Math.min(100, agg));
+}
+
+function playlistEntryRowHTML(entry, position) {
+  const e = entry || {};
+  const title = displayValue(e.title) || shorten(e.filepath || "", 90) || "(unknown)";
+  const indexLabel = e.index == null || e.index === "" ? "-" : String(e.index).padStart(3, "0");
+  const pct = e.percent == null ? 0 : Math.max(0, Math.min(100, Number(e.percent) || 0));
+  const status = String(e.status || "");
+  let detail = "";
+  if (status === "downloading") {
+    const parts = [];
+    if (e.percent != null) parts.push(`${Math.round(pct)}%`);
+    if (displayValue(e.speed)) parts.push(displayValue(e.speed));
+    if (displayValue(e.eta)) parts.push(`ETA ${displayValue(e.eta)}`);
+    if (parts.length) detail = `<div class="entry-detail">${esc(parts.join(" · "))}</div>`;
+  }
+  let error = "";
+  if (status === "failed" && displayValue(e.error)) {
+    error = `<div class="entry-error error-text">${esc(displayValue(e.error))}</div>`;
+  }
+  return `
+  <div class="playlist-entry-row entry-row${status === "waiting" ? " waiting" : ""}${status === "failed" ? " failed" : ""}" data-status="${esc(status)}" data-entry-position="${esc(position)}">
+    <span class="entry-index-chip index-chip" aria-label="Playlist item ${esc(indexLabel)}">${esc(indexLabel)}</span>
+    ${thumbHTML(e.thumb_path || "", "entry-thumb")}
+    <div class="entry-main">
+      <div class="entry-title" title="${esc(title)}">${esc(title)}</div>
+      ${detail}
+      ${error}
+      <div class="progress-track entry-progress"><div class="progress-fill" style="width:${pct}%"></div></div>
+    </div>
+    ${pill(status, statusLabel(status))}
+  </div>`;
+}
+
+function playlistFolderCardHTML(source, opts) {
+  const kind = (opts && opts.kind) || "queue";
+  const obj = source || {};
+  const isQueue = kind === "queue";
+  const entries = playlistEntriesOf(obj, kind);
+  const counted = playlistDoneTotal(obj, kind, entries);
+  const done = counted.done;
+  const total = counted.total;
+  const agg = playlistAggregatePercent(obj, kind, entries, done, total);
+  const groupKey = playlistGroupKey(obj, kind);
+  const expanded = expandedPlaylistGroups.has(groupKey);
+  const title = displayValue(obj.title) || shorten(obj.url || obj.filepath || "", 90) || "(unknown playlist)";
+  const firstThumb = obj.thumb_path || (entries.length ? entries[0].thumb_path : "") || "";
+  const rangeLabel = playlistRangeLabel(obj);
+  const status = String(obj.status || "");
+  const hasFailed = entries.some((e) => String((e && e.status) || "") === "failed");
+  const folderPath = String(obj.playlist_folder || obj.save_dir ||
+    parentOf(obj.filepath || "") ||
+    (Array.isArray(obj.files) && obj.files[0] ? parentOf(obj.files[0]) : "") || "");
+  let actions = "";
+  if (isQueue) {
+    actions += `<button class="btn btn-ghost btn-sm" type="button" data-action="open-playlist-folder" data-id="${esc(obj.id)}" data-folder="${esc(folderPath)}" data-group="${esc(groupKey)}">Open folder</button>`;
+    if (status === "downloading" || status === "paused" || status === "queued") {
+      actions += `<button class="btn btn-ghost btn-sm" type="button" data-action="cancel" data-id="${esc(obj.id)}">Cancel</button>`;
+    }
+    /* Retry failed only when there is a failed entry and the playlist is
+       not actively downloading right now. */
+    if (hasFailed && status !== "downloading") {
+      actions += `<button class="btn btn-ghost btn-sm" type="button" data-action="retry-failed" data-id="${esc(obj.id)}">Retry failed</button>`;
+    }
+  } else {
+    actions += `<button class="btn btn-ghost btn-sm" type="button" data-action="hist-open-folder" data-folder="${esc(folderPath)}">Open folder</button>`;
+  }
+  /* Scoped per page so a history playlist rendered on both the Playlists
+     and History pages never duplicates an element id. */
+  const scope = String((opts && opts.scope) || kind).replace(/[^a-zA-Z0-9_-]+/g, "-");
+  const bodyId = "playlist-body-" + scope + "-" +
+    (String(groupKey).replace(/[^a-zA-Z0-9_-]+/g, "-") || "playlist");
+  const metaBits = [
+    `<span class="playlist-range-label">${esc(rangeLabel)}</span>`,
+    `<span class="playlist-count-label">${esc(done)}/${esc(total)}</span>`,
+  ];
+  if (!isQueue) {
+    if (fmtDate(obj.downloaded_at)) metaBits.push(`<span>${esc(fmtDate(obj.downloaded_at))}</span>`);
+    if (obj.size_bytes) metaBits.push(`<span>${esc(fmtSizeMiB(obj.size_bytes))}</span>`);
+  }
+  const bodyInner = entries.length
+    ? entries.map(playlistEntryRowHTML).join("")
+    : `<div class="dim small playlist-empty-entries">No playlist items yet.</div>`;
+  return `
+  <article class="playlist-folder-card folder-card${expanded ? " expanded is-expanded" : ""}" data-group-id="${esc(groupKey)}" data-group-key="${esc((isQueue ? "q:" : "h:") + groupKey)}" data-kind="${esc(kind)}"${isQueue ? ` data-id="${esc(obj.id)}"` : ""}>
+    <div class="playlist-folder-header folder-header">
+      ${thumbHTML(firstThumb || "", "folder-thumb playlist-thumb")}
+      <div class="playlist-folder-main folder-main">
+        <div class="playlist-folder-title folder-title" title="${esc(title)}">${esc(title)}</div>
+        <div class="playlist-folder-meta folder-meta">${metaBits.join("")}${status ? ` ${pill(status, statusLabel(status))}` : ""}</div>
+        <div class="progress-track playlist-aggregate-progress folder-progress aggregate-progress"><div class="progress-fill aggregate-progress-fill" style="width:${Math.round(agg)}%"></div></div>
+      </div>
+      <div class="playlist-folder-actions folder-actions">${actions}</div>
+      <button class="playlist-chevron folder-chevron icon-btn" type="button" data-action="toggle-playlist" data-group="${esc(groupKey)}" data-id="${esc(obj.id || "")}" aria-expanded="${expanded ? "true" : "false"}" aria-controls="${esc(bodyId)}" aria-label="${expanded ? "Collapse playlist" : "Expand playlist"}" title="${expanded ? "Collapse playlist" : "Expand playlist"}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+    </div>
+    <div class="playlist-folder-body folder-body${expanded ? "" : " hidden"}" id="${esc(bodyId)}"${expanded ? "" : " hidden"}>${bodyInner}</div>
+  </article>`;
 }
 
 function emptyHTML(text) {
@@ -417,13 +669,36 @@ function sigChanged(key, value) {
   return true;
 }
 
+/* Single-video completed entries only: grouped playlist history entries
+   never count as completed downloads here (they live on the Playlists page). */
+function completedSingleCount(snap) {
+  const hist = snap && Array.isArray(snap.history) ? snap.history : null;
+  if (!hist) return (snap && snap.counts && snap.counts.completed) || 0;
+  return hist.filter((e) => String(e.status || "").startsWith("completed") && !e.is_playlist).length;
+}
+
+/* One grouped history playlist entry is one folder, however many files it
+   holds; legacy ungrouped entries dedupe by their group key. */
+function playlistHistoryGroupCount(snap) {
+  const hist = (snap && snap.history) || [];
+  const keys = new Set();
+  hist.filter((e) => e.is_playlist).forEach((e) => {
+    keys.add(playlistGroupKey(e, "history") || String(e.url || e.filepath || ""));
+  });
+  return keys.size;
+}
+
+function playlistFolderCount(snap) {
+  const counts = (snap && snap.counts) || {};
+  if (typeof counts.playlists === "number") return counts.playlists;
+  const queueCount = ((snap && snap.items) || []).filter((i) => i.is_playlist).length;
+  return queueCount + playlistHistoryGroupCount(snap);
+}
+
 function renderBadges(snap) {
   const counts = snap.counts || {};
-  const hist = snap.history || [];
-  const completedCount = hist.filter((e) => String(e.status || "").startsWith("completed")).length;
-  const playlistCount =
-    (snap.items || []).filter((i) => i.is_playlist).length +
-    hist.filter((e) => isPlaylistEntry(e)).length;
+  const completedCount = completedSingleCount(snap);
+  const playlistCount = playlistFolderCount(snap);
   const setBadge = (id, n) => {
     const el = $(id);
     if (!el) return;
@@ -431,7 +706,7 @@ function renderBadges(snap) {
     el.classList.toggle("badge-empty", !n);
   };
   setBadge("badgeDownloads", (counts.active || 0) + (counts.queued || 0));
-  setBadge("badgeCompleted", completedCount || counts.completed || 0);
+  setBadge("badgeCompleted", completedCount);
   setBadge("badgePlaylists", playlistCount);
 }
 
@@ -456,6 +731,9 @@ function renderStatusbar(snap) {
   } else if (activeItem) {
     dotClass = "dot busy";
     statusText = "Engine Status: Downloading…";
+  } else if (items.some((i) => i.status === "waiting")) {
+    /* Tools can disappear mid-download: this is a neutral wait, not a failure. */
+    statusText = "Engine Status: Waiting for tools";
   } else if (items.some((i) => i.status === "failed")) {
     dotClass = "dot error";
     statusText = "Engine Status: Finished with errors";
@@ -464,9 +742,9 @@ function renderStatusbar(snap) {
   if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
 
   const counts = snap.counts || {};
-  const completedCount = (snap.history || []).filter((e) => String(e.status || "").startsWith("completed")).length;
+  const completedCount = completedSingleCount(snap);
   const remaining = activeItem ? (activeItem.remaining || activeItem.eta || "—") : "—";
-  const stats = `Speed: ${activeItem && activeItem.speed ? activeItem.speed : "—"} • Downloads Active: ${counts.active || 0} • Completed: ${completedCount || counts.completed || 0} • Remaining: ${shorten(remaining, 42)}`;
+  const stats = `Speed: ${activeItem && activeItem.speed ? activeItem.speed : "—"} • Downloads Active: ${counts.active || 0} • Completed: ${completedCount || 0} • Remaining: ${shorten(remaining, 42)}`;
   const statsEl = $("statusStats");
   if (statsEl.textContent !== stats) statsEl.textContent = stats;
 }
@@ -507,7 +785,7 @@ function downloadSig(items) {
 
 function renderDownloads(snap) {
   const items = (snap.items || []).filter((i) =>
-    ["downloading", "paused", "queued", "failed", "cancelled"].includes(i.status));
+    ["downloading", "paused", "queued", "waiting", "failed", "cancelled"].includes(i.status));
   const activeCount = (snap.items || []).filter((i) => i.status === "downloading" || i.status === "paused").length;
   $("activeCount").textContent = `(${activeCount} Active)`;
   const sig = downloadSig(items);
@@ -534,7 +812,7 @@ function patchItemRow(row, it) {
   const statusEl = row.querySelector(".row-status");
   if (statusEl) {
     const pill = row.querySelector(".pill");
-    const text = it.status_text || "";
+    const text = statusTextFor(it);
     if (pill) {
       if (pill.textContent !== text) pill.textContent = text;
       const want = "pill" + (rowStatusClass(it) ? " " + rowStatusClass(it) : "");
@@ -562,27 +840,135 @@ function patchItemRow(row, it) {
   }
 }
 
+/* Structural signature for the playlist cards: identity, titles, statuses,
+   counts, range and entry errors — but not the volatile percent/speed/eta,
+   which are patched in place so an open card (and focus on its buttons)
+   survives every poll. */
+function playlistEntrySig(entry) {
+  const e = entry || {};
+  return [
+    e.index == null ? null : e.index, e.title || "", e.status || "",
+    e.error || "", e.thumb_path || "", e.filepath || "",
+  ];
+}
+
+function playlistsStructuralSig(items, histGroups) {
+  return JSON.stringify({
+    items: items.map((i) => [
+      i.id, i.group_id || "", i.playlist_folder || "", i.playlist_start == null ? null : i.playlist_start,
+      i.playlist_end == null ? null : i.playlist_end, i.title || "", i.status || "",
+      i.done_count == null ? null : i.done_count, i.total_count == null ? null : i.total_count,
+      i.playlist_count == null ? null : i.playlist_count, i.thumb_path || "",
+      (i.files || []).length, playlistEntriesOf(i, "queue").map(playlistEntrySig),
+    ]),
+    hist: histGroups.map((e) => [
+      e.group_id || "", e.playlist_folder || "", e.filepath || "", e.title || "", e.status || "",
+      e.playlist_start == null ? null : e.playlist_start,
+      e.playlist_end == null ? null : e.playlist_end,
+      e.downloaded_at || "", e.size_bytes || 0, e.thumb_path || "",
+      (e.files || []).length, playlistEntriesOf(e, "history").map(playlistEntrySig),
+    ]),
+  });
+}
+
+function playlistsVolatileSig(sources) {
+  return JSON.stringify(sources.map(({ obj, kind }) => {
+    const entries = playlistEntriesOf(obj, kind);
+    const counted = playlistDoneTotal(obj, kind, entries);
+    return [
+      counted.done, counted.total,
+      Math.round(playlistAggregatePercent(obj, kind, entries, counted.done, counted.total)),
+      entries.map((e) => [e.percent == null ? null : e.percent, e.speed || "", e.eta || "", e.status || ""]),
+    ];
+  }));
+}
+
+/* Patch the volatile bits (counts, aggregate bar, expanded entry rows)
+   without rebuilding the cards, so header buttons keep focus. */
+function patchPlaylistCards(listEl, sources) {
+  if (!listEl) return;
+  const volatileSig = playlistsVolatileSig(sources);
+  if (volatileSig === playlistVolatileSigCache) return;
+  playlistVolatileSigCache = volatileSig;
+  const byKey = {};
+  sources.forEach(({ obj, kind }) => {
+    byKey[(kind === "queue" ? "q:" : "h:") + playlistGroupKey(obj, kind)] = { obj, kind };
+  });
+  Array.prototype.forEach.call(listEl.querySelectorAll(".playlist-folder-card"), (card) => {
+    const src = byKey[card.dataset.groupKey];
+    if (!src) return;
+    const entries = playlistEntriesOf(src.obj, src.kind);
+    const counted = playlistDoneTotal(src.obj, src.kind, entries);
+    const countEl = card.querySelector(".playlist-count-label");
+    if (countEl) countEl.textContent = `${counted.done}/${counted.total}`;
+    const fill = card.querySelector(".playlist-aggregate-progress .progress-fill");
+    if (fill) {
+      fill.style.width = `${Math.round(playlistAggregatePercent(src.obj, src.kind, entries, counted.done, counted.total))}%`;
+    }
+    const pillEl = card.querySelector(".playlist-folder-meta .pill");
+    if (pillEl && src.obj.status) {
+      pillEl.textContent = statusLabel(src.obj.status);
+      pillEl.className = "pill " + String(src.obj.status || "");
+    }
+    if (card.classList.contains("expanded")) {
+      const body = card.querySelector(".playlist-folder-body");
+      if (body) {
+        body.innerHTML = entries.length
+          ? entries.map(playlistEntryRowHTML).join("")
+          : `<div class="dim small playlist-empty-entries">No playlist items yet.</div>`;
+      }
+    }
+  });
+}
+
 function renderCompleted(snap) {
-  const entries = (snap.history || []).filter((e) => String(e.status || "").startsWith("completed"));
+  /* Completed Downloads shows single videos only — never playlist videos. */
+  const entries = (snap.history || []).filter((e) => String(e.status || "").startsWith("completed") && !e.is_playlist);
   if (!sigChanged("completed", entries)) return;
   $("completedList").innerHTML = entries.length ? entries.map(historyRowHTML).join("") : emptyHTML("No completed downloads yet.");
 }
 
 function renderPlaylists(snap) {
   const items = (snap.items || []).filter((i) => i.is_playlist);
+  /* A finished playlist exists in both places at once: as a queue item and
+     as a grouped history entry. Render the history group only when it does
+     not correspond to an existing queue playlist item, and only once per
+     group_id within history itself. */
+  const queueGroupIds = new Set(
+    items.map((i) => i.group_id).filter((g) => g != null && g !== "").map(String)
+  );
   const itemFiles = new Set();
   (snap.items || []).forEach((i) => (i.files || []).forEach((f) => itemFiles.add(String(f))));
-  const entries = (snap.history || []).filter((e) => isPlaylistEntry(e) && !itemFiles.has(String(e.filepath || "")));
-  const combined = { items, entries };
-  if (!sigChanged("playlists", combined)) return;
-  const html = items.map(itemRowHTML).join("") + entries.map(historyRowHTML).join("");
-  $("playlistList").innerHTML = html || emptyHTML("No playlist downloads yet.");
+  const seenHistoryGroups = new Set();
+  const entries = (snap.history || []).filter((e) => {
+    if (!e.is_playlist) return false;
+    if (e.group_id && queueGroupIds.has(String(e.group_id))) return false;
+    if (Array.isArray(e.files) && e.files.some((f) => itemFiles.has(String(f)))) return false;
+    if (e.group_id && seenHistoryGroups.has(String(e.group_id))) return false;
+    if (e.group_id) seenHistoryGroups.add(String(e.group_id));
+    return true;
+  });
+  const sources = items.map((obj) => ({ obj, kind: "queue" }))
+    .concat(entries.map((obj) => ({ obj, kind: "history" })));
+  const listEl = $("playlistList");
+  const sig = playlistsStructuralSig(items, entries);
+  if (sig !== playlistSigCache) {
+    playlistSigCache = sig;
+    playlistVolatileSigCache = playlistsVolatileSig(sources);
+    listEl.innerHTML = sources.length
+      ? sources.map(({ obj, kind }) => playlistFolderCardHTML(obj, { kind, scope: "page-playlists" })).join("")
+      : emptyHTML("No playlist downloads yet.");
+    return;
+  }
+  patchPlaylistCards(listEl, sources);
 }
 
 function renderHistory(snap) {
   const entries = snap.history || [];
   if (!sigChanged("history", entries)) return;
-  $("historyList").innerHTML = entries.length ? entries.map(historyRowHTML).join("") : emptyHTML("No downloads yet.");
+  $("historyList").innerHTML = entries.length
+    ? entries.map((e) => (e.is_playlist ? playlistFolderCardHTML(e, { kind: "history", scope: "page-history" }) : historyRowHTML(e))).join("")
+    : emptyHTML("No downloads yet.");
 }
 
 function depPill(dep) {
@@ -689,7 +1075,6 @@ function renderAdvanced(snap) {
   $("repairToolsBtn").disabled = running;
   $("updateYtdlpBtn").disabled = running;
   $("updateFfmpegBtn").disabled = running;
-  $("installPythonBtn").disabled = running;
   let pillState = "idle";
   if (ic.error) pillState = "error";
   else if (ic.running) pillState = "running";
@@ -898,139 +1283,316 @@ function renderInstallApp(snap) {
   }
 }
 
-/* ---------------- Welcome (first-run onboarding) ---------------- */
+/* ---------------- Onboarding gate (mandatory first-run setup) ---------------- */
 
-function depIsReady(dep) {
-  return Boolean(dep && dep.found && String(dep.version || "").trim());
+const ONBOARDING_LABELS = { ready: "Ready", missing: "Missing", installing: "Installing" };
+
+function normalizeDepKey(raw) {
+  const key = String(raw == null ? "" : raw).toLowerCase().trim();
+  if (!key) return "";
+  if (key.includes("webview2") || key.includes("webview 2") || key.includes("webview_2")) return "webview2";
+  if (key.includes("yt-dlp") || key.includes("yt_dlp") || key.includes("ytdlp")) return "ytdlp";
+  if (key.includes("ffmpeg")) return "ffmpeg";
+  if (key.includes("javascript") || key.includes("deno") || key.includes("node")) return "js_runtime";
+  if (key.includes("pywebview") || key.includes("webview") || key.includes("interface")) return "webview";
+  return key;
 }
 
-function welcomeDepsOf(snap) {
-  const deps = (snap && snap.deps) || null;
-  return [
-    ["Python", deps && deps.python],
-    ["Interface", deps && deps.webview],
-    ["yt-dlp", deps && deps.ytdlp],
-    ["ffmpeg", deps && deps.ffmpeg],
-  ];
+function requirementsOf(snap) {
+  const r = (snap && snap.requirements) || {};
+  const missing = Array.isArray(r.missing) ? r.missing.map(String) : [];
+  return {
+    ready: r.ready != null ? Boolean(r.ready) : missing.length === 0,
+    missing,
+    checking: Boolean(r.checking),
+    present: Boolean(snap && snap.requirements),
+  };
 }
 
-function renderWelcome(snap) {
-  if (!welcomeOpen || !snap) return;
-  const w = installStateOf(snap);
-  const rows = welcomeDepsOf(snap);
-  const allReady = rows.every(([, dep]) => depIsReady(dep));
-  if (sigChanged("welcomedeeps", rows.map(([, dep]) => dep || null))) {
-    $("welcomeChecklist").innerHTML = rows
-      .map(
-        ([label, dep]) =>
-          `<li class="dep-row"><span class="dep-name">${esc(label)}</span><span class="dep-detail" title="${esc(dep ? (displayValue(dep.version) || displayValue(dep.detail)) : "")}">${esc(depDetail(dep))}</span>${depPill(dep)}</li>`
-      )
-      .join("");
+/* Older backends have no requirements block; fall back to the deps snapshot. */
+function missingSetOf(snap, requirements) {
+  const missing = new Set((requirements.missing || []).map(normalizeDepKey));
+  if (snap && !snap.requirements && snap.deps) {
+    const deps = snap.deps;
+    if (deps.ytdlp && deps.ytdlp.found === false) missing.add("ytdlp");
+    if (deps.ffmpeg && deps.ffmpeg.found === false) missing.add("ffmpeg");
+    if (deps.webview && deps.webview.found === false) missing.add("webview");
   }
-  const msg = w.message || "";
-  if (msg && msg !== welcomeLastMessage) {
-    welcomeLastMessage = msg;
-    /* Once the run is producing output, a stale startup error must not
-       outlive the failure that caused it. */
-    if (w.running || w.percent != null || allReady) welcomeStartError = "";
-    welcomeLogLines.push(msg);
-    if (welcomeLogLines.length > 6) welcomeLogLines = welcomeLogLines.slice(-6);
-    const logEl = $("welcomeLog");
-    logEl.textContent = welcomeLogLines.join("\n");
-    logEl.scrollTop = logEl.scrollHeight;
+  return missing;
+}
+
+function onboardingStateOf(snap) {
+  const o = (snap && snap.onboarding) || {};
+  return {
+    open: Boolean(o.open),
+    installing: Boolean(o.installing),
+    error: o.error ? String(o.error) : "",
+  };
+}
+
+/* The onboarding block reports install progress in snapshot.install. Older
+   snapshots only expose install_state, so accept either. */
+function onboardingInstallOf(snap) {
+  const i = (snap && (snap.install || snap.install_state)) || {};
+  const pct = typeof i.percent === "number" && isFinite(i.percent) ? i.percent : null;
+  return {
+    running: Boolean(i.running),
+    percent: pct,
+    message: String(i.message == null ? "" : i.message),
+    error: i.error ? String(i.error) : "",
+    done: Boolean(i.done),
+  };
+}
+
+function appendOnboardingLog(line) {
+  const text = String(line == null ? "" : line);
+  if (!text) return;
+  onboardingLogLines.push(text);
+  if (onboardingLogLines.length > 200) onboardingLogLines = onboardingLogLines.slice(-200);
+  const el = $("onboardingLog");
+  if (el) {
+    el.textContent = onboardingLogLines.join("\n");
+    el.scrollTop = el.scrollHeight;
   }
-  const bar = $("welcomeBar");
-  if (w.percent == null) {
-    bar.classList.toggle("indeterminate", Boolean(w.running));
-    bar.style.width = w.done ? "100%" : "0%";
-  } else {
-    bar.classList.remove("indeterminate");
-    bar.style.width = `${Math.max(0, Math.min(100, w.percent))}%`;
+}
+
+/* Poll the same install console the Settings panel uses, with its own
+   offset so the two views never consume each other's lines. */
+async function pollOnboardingLog() {
+  if (onboardingLogBusy || demo) return;
+  const a = api();
+  if (!a || typeof a.get_install_console !== "function") return;
+  onboardingLogBusy = true;
+  try {
+    const res = await a.get_install_console(onboardingLogOffset);
+    if (!res) return;
+    if (typeof res.total === "number" && res.total < onboardingLogOffset) {
+      /* Console buffer was cleared/reset elsewhere: start over. */
+      onboardingLogOffset = 0;
+      onboardingLogLines = [];
+      const el = $("onboardingLog");
+      if (el) el.textContent = "";
+      const retry = await a.get_install_console(0);
+      if (retry) {
+        (Array.isArray(retry.lines) ? retry.lines : []).forEach(appendOnboardingLog);
+        if (typeof retry.total === "number") onboardingLogOffset = retry.total;
+      }
+      return;
+    }
+    (Array.isArray(res.lines) ? res.lines : []).forEach(appendOnboardingLog);
+    if (typeof res.total === "number") onboardingLogOffset = res.total;
+  } catch (e) { /* next poll retries */ }
+  finally {
+    onboardingLogBusy = false;
   }
-  const statusEl = $("welcomeStatus");
+}
+
+function renderOnboardingChecklist(snap) {
+  const req = requirementsOf(snap);
+  const inst = onboardingInstallOf(snap);
+  const missing = missingSetOf(snap, req);
+  const installing = Boolean(inst.running || onboardingStateOf(snap).installing);
+  const platform = currentInstallInfo(snap).platform;
+  document.querySelectorAll("#onboardingChecklist [data-dep]").forEach((row) => {
+    const key = row.dataset.dep;
+    if (key === "webview2" && platform && !platform.startsWith("win")) {
+      row.classList.add("hidden");
+      return;
+    }
+    row.classList.remove("hidden");
+    const state = missing.has(key) ? (installing ? "installing" : "missing") : "ready";
+    const stateEl = row.querySelector(".onboarding-item-state");
+    if (!stateEl) return;
+    if (stateEl.dataset.state !== state) stateEl.dataset.state = state;
+    const label = ONBOARDING_LABELS[state] || state;
+    if (stateEl.textContent !== label) stateEl.textContent = label;
+  });
+}
+
+function renderOnboardingProgress(snap) {
+  const inst = onboardingInstallOf(snap);
+  const o = onboardingStateOf(snap);
+  const req = requirementsOf(snap);
+
+  const bar = $("onboardingBar");
+  if (bar) {
+    if (inst.percent == null) {
+      bar.classList.toggle("indeterminate", Boolean(inst.running));
+      bar.style.width = inst.done ? "100%" : "0%";
+    } else {
+      bar.classList.remove("indeterminate");
+      bar.style.width = `${Math.max(0, Math.min(100, inst.percent))}%`;
+    }
+  }
+
+  const errorText = o.error || inst.error || onboardingStartError || "";
+  const statusEl = $("onboardingStatus");
   let statusText = "";
   let statusKind = "";
-  if (w.error) {
-    statusText = String(w.error);
+  if (errorText) {
+    /* The error box carries the real message; keep the live status from
+       repeating it verbatim. */
+    statusText = inst.message && inst.message !== errorText
+      ? inst.message
+      : "Setup paused. Retry to continue.";
     statusKind = "err";
-  } else if (welcomeStartError) {
-    statusText = welcomeStartError;
-    statusKind = "err";
-  } else if (w.running) {
-    statusText = msg || "Installing…";
+  } else if (inst.running || o.installing) {
+    statusText = inst.message || "Installing required tools…";
     statusKind = "warn";
-  } else if (w.done || allReady) {
-    statusText = "All set.";
+  } else if (inst.done || req.ready) {
+    statusText = inst.message || "All set. Starting StreamGet…";
     statusKind = "ok";
-  } else if (msg) {
-    statusText = msg;
+  } else if (inst.message) {
+    statusText = inst.message;
+  } else if (req.checking) {
+    statusText = "Checking required tools…";
+  } else {
+    statusText = "Preparing setup…";
   }
-  statusEl.textContent = statusText;
-  statusEl.className = "welcome-status dim" + (statusKind ? " " + statusKind : "");
-  statusEl.title = statusText;
-  $("welcomeCancelBtn").classList.toggle("hidden", !w.running);
-  const canContinue = allReady || Boolean(w.error) || Boolean(w.done) || Boolean(welcomeStartError);
-  $("welcomeContinueBtn").disabled = Boolean(w.running) || !canContinue;
-  if (!welcomeInstallStarted && !demo && snap.deps && !w.running && !w.done && !w.error && !allReady) {
-    welcomeInstallStarted = true;
-    startWelcomeInstall();
+  if (statusEl) {
+    if (statusEl.textContent !== statusText) statusEl.textContent = statusText;
+    statusEl.className = "onboarding-status" + (statusKind ? " " + statusKind : "");
+    statusEl.title = statusText;
+  }
+
+  const errEl = $("onboardingError");
+  if (errEl) {
+    if (errEl.textContent !== errorText) errEl.textContent = errorText;
+    errEl.classList.toggle("hidden", !errorText);
+  }
+  const retryBtn = $("onboardingRetryBtn");
+  if (retryBtn) retryBtn.classList.toggle("hidden", !errorText);
+}
+
+/* Show/hide the mandatory gate. While it is open the rest of the UI is
+   inert (plus a pointer-events fallback for browsers without inert). */
+function setOnboardingOpen(open) {
+  const gate = $("onboardingGate");
+  if (!gate) return;
+  const isOpen = !gate.classList.contains("hidden");
+  if (Boolean(open) === isOpen) return;
+  const shell = $("appShell");
+  gate.classList.toggle("hidden", !open);
+  onboardingOpen = Boolean(open);
+  if (shell) {
+    if (open) {
+      shell.setAttribute("inert", "");
+      shell.setAttribute("aria-hidden", "true");
+      shell.classList.add("onboarding-locked");
+    } else {
+      shell.removeAttribute("inert");
+      shell.removeAttribute("aria-hidden");
+      shell.classList.remove("onboarding-locked");
+    }
+  }
+  if (open) {
+    /* Fresh view for a new setup run. */
+    onboardingStartError = "";
+    onboardingLastMessage = "";
+    onboardingLogLines = [];
+    onboardingLogOffset = 0;
+    const logEl = $("onboardingLog");
+    if (logEl) logEl.textContent = "";
+    /* Nothing may stay open underneath a mandatory gate. */
+    if (logsOpen) closeLogs();
+    if (updateOpen) closeUpdateModal();
+    trapModalFocus(gate);
+    const panel = gate.querySelector(".onboarding-panel");
+    if (panel && typeof panel.focus === "function") {
+      try { panel.focus(); } catch (e) { /* ignore */ }
+    }
+  } else {
+    releaseModalFocus();
   }
 }
 
-async function startWelcomeInstall() {
+function renderOnboarding(snap) {
+  if (!snap) return;
+  const o = onboardingStateOf(snap);
+  setOnboardingOpen(o.open);
+  if (!o.open) {
+    onboardingInstallStarted = false;
+    onboardingFinished = false;
+    return;
+  }
+
+  renderOnboardingChecklist(snap);
+  renderOnboardingProgress(snap);
+
+  const inst = onboardingInstallOf(snap);
+  const req = requirementsOf(snap);
+
+  /* Live log: install messages drive the same stream the old welcome used,
+     and the console adds the detailed tool output when it is available. */
+  const msg = inst.message || "";
+  if (msg && msg !== onboardingLastMessage) {
+    onboardingLastMessage = msg;
+    /* A stale startup error must not outlive the run that replaced it. */
+    if (inst.running || inst.percent != null || req.ready) onboardingStartError = "";
+    appendOnboardingLog(msg);
+  }
   const a = api();
-  if (!a || typeof a.start_install !== "function") return;
+  if (a && typeof a.get_install_console === "function") {
+    pollOnboardingLog();
+  }
+
+  /* Auto-install once on first open, unless a run already finished or is in
+     progress. */
+  if (!onboardingInstallStarted && !inst.running && !inst.done && !demo) {
+    onboardingInstallStarted = true;
+    startOnboardingInstall();
+  }
+
+  /* The backend normally closes the gate itself; if it leaves it open after
+     a successful run, finish onboarding so the gate can retire. */
+  if (!onboardingFinished && req.ready && inst.done && !inst.running &&
+      !inst.error && !o.error && !demo) {
+    onboardingFinished = true;
+    finishOnboarding();
+  }
+}
+
+async function startOnboardingInstall() {
+  const a = api();
+  if (!a || demo || typeof a.start_install !== "function") return;
+  onboardingStartError = "";
   try {
     const res = await a.start_install();
-    welcomeStartError = res && res.error ? String(res.error) : "";
+    if (res && res.error) onboardingStartError = String(res.error);
   } catch (e) {
-    welcomeStartError = String(e && e.message ? e.message : e);
+    onboardingStartError = String(e && e.message ? e.message : e);
   }
-  if (snapshot) renderWelcome(snapshot);
+  if (snapshot) renderOnboarding(snapshot);
 }
 
-function openWelcomeModal() {
-  if (welcomeOpen) return;
-  welcomeOpen = true;
-  welcomeShown = true;
-  welcomeInstallStarted = false;
-  welcomeStartError = "";
-  welcomeLastMessage = "";
-  welcomeLogLines = [];
-  $("welcomeLog").textContent = "";
-  $("welcomeModal").classList.remove("hidden");
-  if (snapshot) renderWelcome(snapshot);
-  trapModalFocus($("welcomeModal"));
-}
-
-function closeWelcomeModal() {
-  welcomeOpen = false;
-  $("welcomeModal").classList.add("hidden");
-  releaseModalFocus();
-}
-
-async function finishWelcome() {
-  const a = api();
-  if (a && !demo && typeof a.finish_onboarding === "function") {
-    try {
-      await a.finish_onboarding();
-    } catch (e) { /* hide anyway; the flag re-checks next boot */ }
-  }
-  closeWelcomeModal();
-  refreshNow();
-}
-
-async function cancelWelcomeInstall() {
+async function retryOnboarding() {
   const a = api();
   if (!a || demo) return;
+  const btn = $("onboardingRetryBtn");
+  if (btn) btn.disabled = true;
+  onboardingStartError = "";
   try {
-    await a.cancel_install();
-  } catch (e) { /* poll refreshes */ }
+    let res;
+    if (typeof a.retry_install === "function") res = await a.retry_install();
+    else if (typeof a.start_install === "function") res = await a.start_install();
+    else throw new Error("Retry is unavailable on this build.");
+    if (res && res.error) onboardingStartError = String(res.error);
+  } catch (e) {
+    onboardingStartError = String(e && e.message ? e.message : e);
+  }
+  onboardingInstallStarted = true;
+  onboardingFinished = false;
+  if (btn) btn.disabled = false;
+  if (snapshot) renderOnboarding(snapshot);
 }
 
-function maybeShowWelcome() {
-  if (welcomeShown || demo || !snapshot) return;
-  if (snapshot.config && snapshot.config.onboarded === false) openWelcomeModal();
+async function finishOnboarding() {
+  const a = api();
+  if (!a || demo || typeof a.finish_onboarding !== "function") return;
+  try {
+    await a.finish_onboarding();
+  } catch (e) { /* the backend re-checks on the next poll */ }
+  refreshNow();
 }
 
 function syncSettingsInputs(snap) {
@@ -1069,7 +1631,7 @@ function renderDynamic(snap, force) {
   renderHistory(snap);
   renderDeps(snap);
   renderAdvanced(snap);
-  renderWelcome(snap);
+  renderOnboarding(snap);
   renderUpdates(snap);
   renderInstallApp(snap);
   if (currentPage === "settings") syncSettingsInputs(snap);
@@ -1092,6 +1654,33 @@ async function refreshNow() {
 
 /* ---------------- Preview card / fetch ---------------- */
 
+function isPlaylistUrl(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return false;
+  if (/[?&]list=/i.test(raw)) return true;
+  return /\/playlist\b/i.test(raw);
+}
+
+function clearRangeError() {
+  const el = $("rangeError");
+  if (!el) return;
+  el.textContent = "";
+  el.classList.add("hidden");
+}
+
+function showRangeError(message, focusEl) {
+  const el = $("rangeError");
+  if (el) {
+    el.textContent = message;
+    el.classList.remove("hidden");
+    /* Ensure visible even when range controls are hidden (e.g. URL-detected playlist mode). */
+    el.style.display = "";
+  }
+  if (focusEl && typeof focusEl.focus === "function") {
+    try { focusEl.focus(); } catch (e) { /* ignore */ }
+  }
+}
+
 /* The Playlist Range controls are flat siblings inside .mode-row in
    index.html (divider, #rangeLabel, Start label/input, Stop label/input)
    with no wrapper element, so tag them once with .range-ctl and toggle
@@ -1109,6 +1698,7 @@ function collectRangeControls() {
     start,
     end ? end.previousElementSibling : null,
     end,
+    $("rangeError"),
   ]
     .filter(Boolean)
     .forEach((el) => el.classList.add("range-ctl"));
@@ -1128,6 +1718,7 @@ function syncMode() {
   $("rangeEnd").disabled = !isPlaylist;
   updateModeVisibility();
   updateDownloadLabel();
+  clearRangeError();
 }
 
 function updateDownloadLabel() {
@@ -1254,10 +1845,36 @@ async function doDownload() {
     showToast("Demo mode — connect the app to download.");
     return;
   }
-  /* Only send the previewed info/range when it still belongs to the URL in
-     the box — otherwise playlist A's range would silently apply to B. */
+  /* Only send the previewed info when it still belongs to the URL in
+     the box — otherwise playlist A's metadata would silently apply to B. */
   const previewOk = previewMatchesInput();
-  const wantRange = $("modeSelect").value === "playlist" && previewOk;
+  const playlistMode = $("modeSelect").value === "playlist" || isPlaylistUrl(url);
+  const startInput = $("rangeStart");
+  const endInput = $("rangeEnd");
+  const startRaw = String(startInput.value || "").trim();
+  const endRaw = String(endInput.value || "").trim();
+  if (playlistMode) {
+    if (startRaw && !/^\d+$/.test(startRaw)) {
+      showRangeError("Use whole numbers only for the playlist range.", startInput);
+      return;
+    }
+    if (endRaw && !/^\d+$/.test(endRaw)) {
+      showRangeError("Use whole numbers only for the playlist range.", endInput);
+      return;
+    }
+    const startNum = startRaw ? Number(startRaw) : null;
+    const endNum = endRaw ? Number(endRaw) : null;
+    if (startNum !== null && startNum < 1) {
+      showRangeError("Start must be 1 or higher.", startInput);
+      return;
+    }
+    const effectiveStart = startNum !== null ? startNum : 1;
+    if (endNum !== null && endNum < effectiveStart) {
+      showRangeError("Stop must be greater than or equal to Start.", endInput);
+      return;
+    }
+    clearRangeError();
+  }
   const btn = $("downloadBtn");
   btn.disabled = true;
   const payload = {
@@ -1265,8 +1882,8 @@ async function doDownload() {
     quality: $("qualitySelect").value,
     container: $("formatSelect").value,
     mode: $("modeSelect").value,
-    start: wantRange ? $("rangeStart").value || null : null,
-    end: wantRange ? $("rangeEnd").value || null : null,
+    start: playlistMode ? (startRaw || null) : null,
+    end: playlistMode ? (endRaw || null) : null,
     save_dir: (snapshot && snapshot.config && snapshot.config.last_folder) || "",
     open_after: $("openAfter").checked,
     embed_thumbnail: $("embedThumb").checked,
@@ -1286,6 +1903,7 @@ async function doDownload() {
     $("urlInput").value = "";
     $("rangeStart").value = "";
     $("rangeEnd").value = "";
+    clearRangeError();
     hidePreview();
     showPage("downloads");
     await refreshNow();
@@ -1304,7 +1922,10 @@ let modalTrapHandler = null;
 
 function focusableIn(container) {
   if (!container || !container.querySelectorAll) return [];
-  return Array.prototype.slice.call(container.querySelectorAll(FOCUSABLE_SEL));
+  return Array.prototype.slice.call(container.querySelectorAll(FOCUSABLE_SEL))
+    /* Hidden controls (e.g. the Retry button before an error) are not part
+       of the tab order. */
+    .filter((el) => !(el.closest && el.closest(".hidden")));
 }
 
 /* Move focus into a dialog: remember the trigger, focus the first focusable
@@ -1387,6 +2008,8 @@ async function pollLogsOnce() {
 }
 
 async function openLogs() {
+  /* The onboarding gate is mandatory: no modal may open beneath it. */
+  if (onboardingOpen) return;
   $("logsModal").classList.remove("hidden");
   logsOpen = true;
   $("logsPre").textContent = "";
@@ -1415,6 +2038,8 @@ function closeLogs() {
 /* ---------------- Updates modal / install app actions ---------------- */
 
 function openUpdateModal(uOpt) {
+  /* The onboarding gate is mandatory: no modal may open beneath it. */
+  if (onboardingOpen) return;
   const u = uOpt || currentUpdate(snapshot);
   if (!u.latest) return;
   $("updateModalLine").textContent = `StreamGet v${displayValue(u.latest)} is available (you have v${displayValue(u.current)}).`;
@@ -1716,6 +2341,8 @@ function bindControls() {
   });
   $("urlInput").addEventListener("input", invalidatePreview);
   $("modeSelect").addEventListener("change", syncMode);
+  $("rangeStart").addEventListener("input", clearRangeError);
+  $("rangeEnd").addEventListener("input", clearRangeError);
 
   $("pasteBtn").addEventListener("click", async () => {
     /* The backend exposes no paste_text method — clipboard API or hint only. */
@@ -1880,19 +2507,21 @@ function bindControls() {
   $("updateModal").addEventListener("click", (e) => {
     if (e.target === $("updateModal")) closeUpdateModal();
   });
-  /* Welcome modal: Esc deliberately does not close it (onboarding) — only
-     the Skip/Continue buttons dismiss it (see finishWelcome). */
-  $("welcomeContinueBtn").addEventListener("click", finishWelcome);
-  $("welcomeSkipBtn").addEventListener("click", finishWelcome);
-  $("welcomeCancelBtn").addEventListener("click", cancelWelcomeInstall);
+  $("onboardingRetryBtn").addEventListener("click", retryOnboarding);
   $("uninstallAppBtn").addEventListener("click", doUninstallApp);
   $("repairToolsBtn").addEventListener("click", () => startAdvancedAction("repair_tools"));
   $("updateYtdlpBtn").addEventListener("click", () => startAdvancedAction("update_ytdlp"));
   $("updateFfmpegBtn").addEventListener("click", () => startAdvancedAction("update_ffmpeg"));
-  $("installPythonBtn").addEventListener("click", () => startAdvancedAction("install_python"));
   $("openPowershellBtn").addEventListener("click", () => startAdvancedAction("open_powershell"));
   $("clearConsoleBtn").addEventListener("click", clearInstallConsole);
+  /* The onboarding gate has no dismiss gesture: ignore Escape while it is
+     open so it cannot close itself or any modal underneath it. */
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && onboardingOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (e.key === "Escape" && logsOpen) closeLogs();
     if (e.key === "Escape" && updateOpen) closeUpdateModal();
   });
@@ -1927,9 +2556,33 @@ function bindControls() {
     const btn = e.target.closest("[data-action]");
     if (!btn || btn.disabled) return;
     const action = btn.dataset.action;
+    /* Playlist expand/collapse is purely local UI state: it must work in
+       demo mode too, and it flips the persistent per-group expanded set. */
+    if (action === "toggle-playlist") {
+      const groupKey = btn.dataset.group || btn.dataset.id || "";
+      const expanded = expandedPlaylistGroups.has(groupKey);
+      if (expanded) expandedPlaylistGroups.delete(groupKey);
+      else expandedPlaylistGroups.add(groupKey);
+      const nowExpanded = !expanded;
+      btn.setAttribute("aria-expanded", nowExpanded ? "true" : "false");
+      btn.setAttribute("aria-label", nowExpanded ? "Collapse playlist" : "Expand playlist");
+      btn.title = nowExpanded ? "Collapse playlist" : "Expand playlist";
+      const card = btn.closest(".playlist-folder-card");
+      if (card) {
+        card.classList.toggle("expanded", nowExpanded);
+        card.classList.toggle("is-expanded", nowExpanded);
+        const body = card.querySelector(".playlist-folder-body");
+        if (body) {
+          body.classList.toggle("hidden", !nowExpanded);
+          if (nowExpanded) body.removeAttribute("hidden");
+          else body.setAttribute("hidden", "");
+        }
+      }
+      return;
+    }
     const a = api();
     if (!a || demo) {
-      if (action.startsWith("hist-open") || action.startsWith("open-")) {
+      if (action.startsWith("hist-open") || action.startsWith("open-") || action === "retry-failed") {
         showToast("Demo mode — files cannot be opened here.");
       }
       return;
@@ -1949,6 +2602,39 @@ function bindControls() {
           $("historyMsg").textContent = res.error;
           showToast(res.error, true);
         }
+        return;
+      }
+      if (action === "open-playlist-folder") {
+        const playlistId = parseInt(btn.dataset.id, 10);
+        if (typeof a.open_playlist_folder === "function") {
+          const res = await a.open_playlist_folder(playlistId);
+          if (res && res.error) showToast(res.error, true);
+        } else if (btn.dataset.folder) {
+          /* Older backend without open_playlist_folder: open the folder path. */
+          const res = await a.open_any(btn.dataset.folder || "");
+          if (res && res.error) showToast(res.error, true);
+        } else {
+          showToast("Open folder is unavailable on this build.", true);
+        }
+        return;
+      }
+      if (action === "retry-failed") {
+        const playlistId = parseInt(btn.dataset.id, 10);
+        if (typeof a.retry_failed_items === "function") {
+          const res = await a.retry_failed_items(playlistId);
+          if (res && res.error) showToast(res.error, true);
+          else if (res && typeof res.retried === "number") {
+            showToast(`Retrying ${res.retried} failed item${res.retried === 1 ? "" : "s"}.`);
+          } else {
+            showToast("Retrying failed items.");
+          }
+        } else if (typeof a.retry_item === "function") {
+          await a.retry_item(playlistId);
+          showToast("Queued again.");
+        } else {
+          showToast("Retry failed is unavailable on this build.", true);
+        }
+        refreshNow();
         return;
       }
       const id = parseInt(btn.dataset.id, 10);
@@ -2018,7 +2704,6 @@ async function startReal() {
   else applyThemeSetting((snapshot && snapshot.config && snapshot.config.theme) || "system");
   syncPreviewDefaults(snapshot);
   renderDynamic(snapshot, true);
-  maybeShowWelcome();
   bootUpdateCheck();
   setInterval(async () => {
     if (pollBusy || demo) return;
@@ -2058,9 +2743,9 @@ function startDemo() {
     count: null,
     error: null,
   });
-  /* Demo-only QA hook for headless screenshots (startDemo never runs in the
+  /* Demo-only QA hooks for headless screenshots (startDemo never runs in the
      real app): ?page=settings opens that page, ?modal=update opens the
-     update modal, ?welcome=1 opens the onboarding modal; the page may
+     update modal, ?onboarding=1 forces the setup gate open; the page may
      also be given as ?demo=settings. */
   try {
     const params = new URLSearchParams(location.search);
@@ -2070,7 +2755,12 @@ function startDemo() {
       showPage(page);
     }
     if (params.get("modal") === "update") openUpdateModal();
-    if (params.get("welcome") === "1") openWelcomeModal();
+    if (params.get("onboarding") === "1") {
+      snapshot.onboarding = { open: true, installing: true, error: null };
+      snapshot.requirements = { ready: false, missing: ["ffmpeg", "js_runtime"], checking: false };
+      snapshot.install = { running: true, percent: null, message: "Installing required tools…", error: null, done: false };
+      renderDynamic(snapshot, true);
+    }
   } catch (e) { /* ignore */ }
 }
 

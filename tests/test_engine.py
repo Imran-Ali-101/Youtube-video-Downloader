@@ -20,6 +20,7 @@ from engine import (
     DownloaderEngine,
     build_command,
     parse_progress_line,
+    sanitize_path_component,
 )
 
 
@@ -63,6 +64,28 @@ if mode == "exit0_no_marker":
     emit_progress("50.0%")
     emit_progress("100.0%")
     # no file, no marker
+    sys.exit(0)
+
+if mode == "exit0_warning_no_marker":
+    print(f"[download] Destination: {dest}", flush=True)
+    emit_progress("50.0%")
+    print("WARNING: something", flush=True)
+    sys.exit(0)
+
+if mode == "js_warn_fail":
+    print(f"[download] Destination: {dest}", flush=True)
+    print("WARNING: No supported JavaScript runtime found. YouTube may not work correctly.", flush=True)
+    print("WARNING: No supported JavaScript runtime found. YouTube may not work correctly.", flush=True)
+    emit_progress("10.0%")
+    print("ERROR: unable to extract video data", flush=True)
+    sys.exit(1)
+
+if mode == "js_warn_success":
+    print("WARNING: No supported JavaScript runtime found. YouTube may not work correctly.", flush=True)
+    print(f"[download] Destination: {dest}", flush=True)
+    emit_progress("100.0%")
+    dest.write_bytes(b"fake video content")
+    print(f"STREAMGET_FILE:{dest}", flush=True)
     sys.exit(0)
 
 if mode == "marker_missing_file":
@@ -197,6 +220,59 @@ def collect_events():
     return events, on_event
 
 
+class TestSanitizePathComponent:
+    def test_windows_illegal_chars_replaced_on_any_platform(self):
+        out = sanitize_path_component('a:b|c?d*e"f<g>h/i\\j')
+        for ch in '<>:"/\\|?*':
+            assert ch not in out
+        assert out == "a_b_c_d_e_f_g_h_i_j"
+        assert sanitize_path_component("a:b") == "a_b"
+
+    def test_control_characters_replaced(self):
+        out = sanitize_path_component("a\x00b\nc\td")
+        assert out == "a_b_c_d"
+        assert all(ord(ch) >= 32 for ch in out)
+
+    def test_whitespace_collapsed_and_stripped(self):
+        assert sanitize_path_component("  hello    world  ") == "hello world"
+        assert sanitize_path_component("a  b   c") == "a b c"
+
+    def test_trailing_dots_and_spaces_stripped(self):
+        assert sanitize_path_component("name...") == "name"
+        assert sanitize_path_component("name. .  ") == "name"
+        assert sanitize_path_component("...name") == "...name"
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("CON", "_CON"),
+            ("nul.txt", "_nul.txt"),
+            ("com1", "_com1"),
+            ("LPT9.mp4", "_LPT9.mp4"),
+        ],
+    )
+    def test_reserved_device_names_prefixed(self, raw, expected):
+        assert sanitize_path_component(raw) == expected
+
+    @pytest.mark.parametrize("raw", ["", None, "   ", "..."])
+    def test_empty_result_becomes_playlist(self, raw):
+        assert sanitize_path_component(raw) == "Playlist"
+
+    def test_long_input_truncated_to_max_length(self):
+        out = sanitize_path_component("x" * 300)
+        assert len(out) == 100
+        assert out == "x" * 100
+        assert len(sanitize_path_component("y" * 300, max_length=12)) == 12
+
+    def test_output_identical_across_platforms(self, monkeypatch):
+        raw = 'name:with*illegal?chars <and> "quotes" and CON ...  '
+        normal = sanitize_path_component(raw)
+        monkeypatch.setattr(sys, "platform", "win32")
+        assert sanitize_path_component(raw) == normal
+        monkeypatch.setattr(sys, "platform", "linux")
+        assert sanitize_path_component(raw) == normal
+
+
 class TestBuildCommand:
     def test_build_command_quality_and_format(self, tmp_path: Path):
         req = DownloadRequest(
@@ -264,7 +340,7 @@ class TestBuildCommand:
         )
         cmd = build_command(req)
         pi = cmd.index("--playlist-items")
-        assert cmd[pi + 1] == "2-5"
+        assert cmd[pi + 1] == "2:5"
         assert "--ignore-errors" in cmd
 
         # only end set
@@ -276,19 +352,90 @@ class TestBuildCommand:
         )
         cmd2 = build_command(req2)
         pi2 = cmd2.index("--playlist-items")
-        assert cmd2[pi2 + 1] == "1-3"
+        assert cmd2[pi2 + 1] == "1:3"
         assert "--ignore-errors" in cmd2
 
-        # single video (no range, playlist mode by default) -> ignore errors but no range flag
+        # single video (no range, playlist mode by default) -> always sends "1:" and ignore-errors
         req3 = DownloadRequest(url="https://example.com/watch?v=1", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"])
         cmd3 = build_command(req3)
-        assert "--playlist-items" not in cmd3
+        pi3 = cmd3.index("--playlist-items")
+        assert cmd3[pi3 + 1] == "1:"
         assert "--ignore-errors" in cmd3
 
-        # explicit no-playlist: do not force ignore-errors
+        # explicit no-playlist: no --playlist-items and do not force ignore-errors
         req4 = DownloadRequest(url="https://example.com/watch?v=1", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"], no_playlist=True)
         cmd4 = build_command(req4)
+        assert "--playlist-items" not in cmd4
+        assert "--no-playlist" in cmd4
         assert "--ignore-errors" not in cmd4
+
+    @pytest.mark.parametrize(
+        "start,end,expected",
+        [
+            (None, None, "1:"),
+            (1, None, "1:"),
+            (3, 5, "3:5"),
+            (None, 4, "1:4"),
+            (2, 2, "2:2"),
+            (10, 10, "10:10"),
+        ],
+    )
+    def test_build_command_playlist_items_exact_value(self, tmp_path: Path, start, end, expected):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            playlist_start=start,
+            playlist_end=end,
+            ytdlp_cmd=["yt-dlp"],
+        )
+        cmd = build_command(req)
+        pi = cmd.index("--playlist-items")
+        assert cmd[pi + 1] == expected
+        # --ignore-errors immediately follows --playlist-items in playlist mode
+        assert cmd[pi + 2] == "--ignore-errors"
+        assert pi < cmd.index("--")
+
+    def test_build_command_no_playlist_has_no_playlist_items(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/watch?v=1",
+            save_dir=tmp_path,
+            playlist_start=3,
+            playlist_end=5,
+            ytdlp_cmd=["yt-dlp"],
+            no_playlist=True,
+        )
+        cmd = build_command(req)
+        assert "--playlist-items" not in cmd
+        assert "--no-playlist" in cmd
+
+    @pytest.mark.parametrize(
+        "start,end",
+        [
+            (0, None),
+            (None, 0),
+            (5, 3),
+        ],
+    )
+    def test_build_command_rejects_invalid_playlist_range(self, tmp_path: Path, start, end):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            playlist_start=start,
+            playlist_end=end,
+            ytdlp_cmd=["yt-dlp"],
+        )
+        with pytest.raises(ValueError):
+            build_command(req)
+
+    def test_build_command_item_marker_print_after_file_marker(self, tmp_path: Path):
+        req = DownloadRequest(url="https://example.com/v", save_dir=tmp_path, ytdlp_cmd=["yt-dlp"])
+        cmd = build_command(req)
+        print_values = [cmd[i + 1] for i, value in enumerate(cmd) if value == "--print"]
+        after_move = [value for value in print_values if value.startswith("after_move:")]
+        assert after_move == [
+            "after_move:STREAMGET_FILE:%(filepath)s",
+            "after_move:STREAMGET_ITEM:%(playlist_index)s|%(playlist_count)s",
+        ]
 
     def test_build_command_rejects_empty_url(self, tmp_path: Path):
         with pytest.raises(ValueError):
@@ -299,6 +446,102 @@ class TestBuildCommand:
             build_command(DownloadRequest(url="Paste YouTube / playlist URL here...", save_dir=tmp_path))
         with pytest.raises(ValueError):
             build_command(DownloadRequest(url="https://x.com", save_dir=tmp_path, quality="999"))
+
+
+class TestPlaylistFolderLayout:
+    PLAYLIST_TEMPLATE = "%(playlist_index)03d - %(title).150s [%(id)s] (%(height)sp).%(ext)s"
+    SINGLE_TEMPLATE = "%(title).150s [%(id)s] (%(height)sp).%(ext)s"
+
+    def _output(self, cmd: list[str]) -> str:
+        return cmd[cmd.index("-o") + 1]
+
+    def test_playlist_folder_template(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            playlist_folder="My Playlist",
+        )
+        cmd = build_command(req)
+        out = self._output(cmd)
+        assert out == str(tmp_path / "My Playlist" / self.PLAYLIST_TEMPLATE)
+        assert Path(out).parent == tmp_path / "My Playlist"
+        assert Path(out).name == self.PLAYLIST_TEMPLATE
+
+    def test_playlist_without_folder_keeps_old_template(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+        )
+        assert self._output(build_command(req)) == str(tmp_path / self.SINGLE_TEMPLATE)
+
+        # Empty folders are treated as absent.
+        for blank in ("", None):
+            req_blank = DownloadRequest(
+                url="https://example.com/playlist?list=abc",
+                save_dir=tmp_path,
+                ytdlp_cmd=["yt-dlp"],
+                playlist_folder=blank,
+            )
+            assert self._output(build_command(req_blank)) == str(tmp_path / self.SINGLE_TEMPLATE)
+
+    def test_no_playlist_ignores_folder(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/watch?v=1",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            playlist_folder="My Playlist",
+            no_playlist=True,
+        )
+        assert self._output(build_command(req)) == str(tmp_path / self.SINGLE_TEMPLATE)
+
+    def test_begin_marker_present_in_playlist_mode(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+        )
+        cmd = build_command(req)
+        print_values = [cmd[i + 1] for i, value in enumerate(cmd) if value == "--print"]
+        begins = [value for value in print_values if value.startswith("before_dl:STREAMGET_BEGIN:")]
+        assert len(begins) == 1
+        assert begins[0] == "before_dl:STREAMGET_BEGIN:%(playlist_index)s\x1f%(title)s"
+        assert begins[0].startswith("before_dl:STREAMGET_BEGIN:%(playlist_index)s\x1f")
+        # Markers must still be arguments (each --print immediately precedes its value).
+        begin_idx = cmd.index(begins[0])
+        assert cmd[begin_idx - 1] == "--print"
+
+    def test_begin_marker_absent_with_no_playlist(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/watch?v=1",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            no_playlist=True,
+        )
+        cmd = build_command(req)
+        assert not any("STREAMGET_BEGIN" in value for value in cmd)
+
+    def test_write_thumbnail_present_in_playlist_mode(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+        )
+        cmd = build_command(req)
+        assert cmd.count("--write-thumbnail") == 1
+        assert "--embed-thumbnail" not in cmd
+
+    def test_write_thumbnail_not_duplicated_when_embedding(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/playlist?list=abc",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            embed_thumbnail=True,
+        )
+        cmd = build_command(req)
+        assert cmd.count("--write-thumbnail") == 1
+        assert "--embed-thumbnail" in cmd
 
 
 class TestParseProgressLine:
@@ -334,6 +577,46 @@ class TestParseProgressLine:
         # unknown
         assert parse_progress_line("some other line") is None
         assert parse_progress_line("") is None
+
+    @pytest.mark.parametrize(
+        "line,expected_index,expected_count",
+        [
+            ("STREAMGET_ITEM:2|10", 2, 10),
+            ("STREAMGET_ITEM:NA|NA", None, None),
+            ("STREAMGET_ITEM:3|NA", 3, None),
+            ("STREAMGET_ITEM:x|y", None, None),
+        ],
+    )
+    def test_parse_playlist_item_line(self, line, expected_index, expected_count):
+        ev = parse_progress_line(line)
+        assert ev is not None
+        assert ev.type == "playlist_item"
+        assert ev.playlist_index == expected_index
+        assert ev.playlist_count == expected_count
+        assert ev.message == line
+
+    def test_parse_playlist_begin_line(self):
+        line = "STREAMGET_BEGIN:2\x1fMy Video"
+        ev = parse_progress_line(line)
+        assert ev is not None
+        assert ev.type == "playlist_begin"
+        assert ev.playlist_index == 2
+        assert ev.filename == "My Video"
+        assert ev.message == line
+
+    def test_parse_playlist_begin_unknown_index_and_empty_title(self):
+        ev = parse_progress_line("STREAMGET_BEGIN:NA\x1f")
+        assert ev is not None
+        assert ev.type == "playlist_begin"
+        assert ev.playlist_index is None
+        assert ev.filename == ""
+
+    def test_parse_playlist_begin_malformed_index(self):
+        ev = parse_progress_line("STREAMGET_BEGIN:x\x1fUntitled")
+        assert ev is not None
+        assert ev.type == "playlist_begin"
+        assert ev.playlist_index is None
+        assert ev.filename == "Untitled"
 
 
 class TestDownloadRegression:
@@ -866,3 +1149,172 @@ class TestBuildCommandFlags:
         assert "--embed-thumbnail" not in cmd2
         assert "--embed-subs" not in cmd2
         assert "--no-playlist" not in cmd2
+
+
+class TestMarkerAndJsRuntimeRegression:
+    _JS_HINT = " - Hint: YouTube now needs a JavaScript runtime (deno or node). Install it in Settings & Paths."
+
+    def test_marker_existing_unicode_file_with_spaces_and_ogg_counts_as_succeeded(self, tmp_path: Path, monkeypatch):
+        filename = "Vidéo Ünïcode [abc] (1080p).ogg"
+        monkeypatch.setenv("FAKE_FILENAME", filename)
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "success")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        target = req.save_dir / filename
+        assert target.exists()
+        assert result.ok is True
+        assert result.succeeded == 1
+        assert result.failed == 0
+        assert result.returncode == 0
+        assert result.errors == []
+        assert result.files == [str(target)]
+
+    def test_parse_progress_line_windows_backslash_unicode_path_preserved(self):
+        expected = r"C:\Users\Jörg\My Videos\v [id] (1080p).mp4"
+        ev = parse_progress_line("STREAMGET_FILE:" + expected)
+        assert ev is not None
+        assert ev.type == "file_finished"
+        assert ev.filepath == expected
+
+    def test_build_command_js_runtime_present_with_exact_value(self, tmp_path: Path):
+        req = DownloadRequest(
+            url="https://example.com/v",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            js_runtime="deno",
+        )
+        cmd = build_command(req)
+        idx = cmd.index("--js-runtimes")
+        assert cmd[idx + 1] == "deno"
+        assert idx < cmd.index("--")
+
+        exact = r"node:C:\Tools\node.exe"
+        req2 = DownloadRequest(
+            url="https://example.com/v",
+            save_dir=tmp_path,
+            ytdlp_cmd=["yt-dlp"],
+            js_runtime=exact,
+        )
+        cmd2 = build_command(req2)
+        idx2 = cmd2.index("--js-runtimes")
+        assert cmd2[idx2 + 1] == exact
+        assert idx2 < cmd2.index("--")
+
+    def test_build_command_js_runtime_absent_when_none_or_blank(self, tmp_path: Path):
+        for value in (None, "", "   "):
+            req = DownloadRequest(
+                url="https://example.com/v",
+                save_dir=tmp_path,
+                ytdlp_cmd=["yt-dlp"],
+                js_runtime=value,
+            )
+            cmd = build_command(req)
+            assert "--js-runtimes" not in cmd
+
+    def test_windows_first_taskkill_uses_force_and_tree(self, monkeypatch):
+        calls: list[list[str]] = []
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0)
+
+        class FakeProc:
+            pid = 4242
+
+            def poll(self):
+                return None
+
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(subprocess, "run", fake_run)
+        engine = DownloaderEngine(lambda e: None)
+        engine._terminate(FakeProc())  # noqa: SLF001 - regression test for the private helper
+
+        assert calls, "taskkill was never called"
+        first = calls[0]
+        assert first[0] == "taskkill"
+        assert "4242" in first
+        assert "/T" in first
+        assert "/F" in first
+
+    def test_exit0_no_marker_last_warning_line_becomes_error(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "exit0_warning_no_marker")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert result.succeeded == 0
+        assert result.files == []
+        assert result.returncode == 0
+        assert result.failed >= 1
+        assert any("WARNING: something" in e for e in result.errors)
+        assert "Download failed." not in result.errors
+
+    def test_js_warning_failing_download_hint_exactly_once(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "js_warn_fail")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert result.failed == 1
+        assert result.errors
+        assert sum(e.count(self._JS_HINT) for e in result.errors) == 1
+        assert result.errors[0].endswith(self._JS_HINT)
+
+    def test_js_warning_successful_download_no_error(self, tmp_path: Path):
+        fake = write_fake(tmp_path)
+        req = make_req(tmp_path, fake, "js_warn_success")
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is True
+        assert result.succeeded == 1
+        assert result.failed == 0
+        assert result.errors == []
+        assert not any(self._JS_HINT.strip() in e for e in result.errors)
+        assert not any(e.type == "error" for e in events)
+
+    @pytest.mark.parametrize(
+        "warning_line",
+        [
+            "WARNING: No supported JavaScript runtime found.",
+            "WARNING: n challenge solving failed: something",
+            "WARNING: JS challenges are not available.",
+        ],
+    )
+    def test_js_warning_markers_each_add_hint_on_failure(self, tmp_path: Path, warning_line: str):
+        env_out = tmp_path / "out"
+        env_out.mkdir(parents=True, exist_ok=True)
+        wrapper = tmp_path / "wrapper_js_marker.py"
+        wrapper.write_text(
+            "from __future__ import annotations\n"
+            "import sys\n"
+            f"print({warning_line!r}, flush=True)\n"
+            "print('ERROR: unable to extract video data', flush=True)\n"
+            "sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        req = DownloadRequest(url="https://example.com/watch?v=abc", save_dir=env_out, ytdlp_cmd=[sys.executable, str(wrapper)])
+        events, on_event = collect_events()
+        engine = DownloaderEngine(on_event)
+        result = engine.download(req, threading.Event())
+
+        assert result.ok is False
+        assert sum(e.count(self._JS_HINT) for e in result.errors) == 1
+        assert result.errors[0].endswith(self._JS_HINT)

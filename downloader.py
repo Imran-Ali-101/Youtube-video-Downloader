@@ -10,6 +10,7 @@ only imported inside functions, after the bootstrap.
 from __future__ import annotations
 
 import os
+import platform
 import queue
 import sys
 import threading
@@ -17,7 +18,7 @@ from pathlib import Path
 
 import runtime_imports  # noqa: F401  (force-bundle stdlib for runtime-loaded pywebview stack)
 import deps
-from app_paths import APP_VERSION, ensure_desktop_shortcut, load_config
+from app_paths import APP_NAME, APP_VERSION, ensure_desktop_shortcut, load_config
 
 try:  # backend contract (lands with the v2.3 backend upgrade)
     from app_paths import libs_dir
@@ -284,6 +285,7 @@ def launch() -> int:
     background = "#eef3f8" if theme_setting == "light" else "#0a141f"
 
     api = Api()
+    api.start_requirements_watcher()
     try:
         install_result = api.auto_install_if_needed()
         if install_result and not install_result.get("skipped"):
@@ -375,6 +377,124 @@ def _run_self_test(result_path: Path | None = None) -> int:
     return 0 if not failed else 1
 
 
+def _doctor_webview_line() -> str:
+    """Report whether pywebview can be imported (never raises)."""
+    try:
+        webview = _import_webview()
+    except Exception as exc:
+        return f"Webview: not importable: {exc}"
+    version = None
+    try:
+        import importlib.metadata as _metadata
+
+        version = _metadata.version("pywebview")
+    except Exception:
+        version = None
+    detail = version or getattr(webview, "__file__", None) or "unknown version"
+    return f"Webview: ok ({detail})"
+
+
+def _doctor_gi_line() -> str:
+    """Report whether the GTK introspection bindings (gi) can be imported."""
+    try:
+        import gi  # type: ignore
+    except Exception as exc:
+        return f"gi (GTK): not importable: {exc}"
+    version = getattr(gi, "__version__", None) or "unknown version"
+    return f"gi (GTK): ok ({version})"
+
+
+def _doctor_tool_line(
+    label: str,
+    display: str | None,
+    cmd: list[str] | None,
+    extra_args: list[str],
+) -> str:
+    """Format one external-tool line: found with version, not found, or unverified."""
+    if not display:
+        return f"{label}: not found"
+    version = None
+    if cmd:
+        try:
+            version = deps._run_version(list(cmd) + list(extra_args))
+        except Exception:
+            version = None
+    if version:
+        return f"{label}: {display} {version}"
+    return f"{label}: unverified ({display} exists but could not be run)"
+
+
+def _run_doctor() -> int:
+    """Print a plain-text diagnostic report; always returns 0.
+
+    A missing optional tool must never make the diagnostic fail: each probe is
+    guarded individually. Only an unexpected error while building the report
+    prints a message and returns 1. Needs no display, Tk or webview.
+    """
+    try:
+        try:
+            frozen = bool(deps.is_frozen())
+        except Exception:
+            frozen = bool(getattr(sys, "frozen", False))
+
+        print(f"{APP_NAME} doctor (v{APP_VERSION})")
+        print(f"OS: {platform.system()} {platform.release()} ({platform.platform()})")
+        print(f"Architecture: {platform.machine()}")
+        print(f"Python: {platform.python_version()} ({platform.python_implementation()}), {sys.executable}")
+        print(f"Frozen: {'yes' if frozen else 'no'}")
+        print(_doctor_webview_line())
+        if sys.platform.startswith("linux"):
+            print(_doctor_gi_line())
+
+        try:
+            ytdlp_cmd = deps.ytdlp_command()
+        except Exception:
+            ytdlp_cmd = None
+        print(
+            _doctor_tool_line(
+                "yt-dlp",
+                " ".join(str(part) for part in ytdlp_cmd) if ytdlp_cmd else None,
+                ytdlp_cmd,
+                ["--version"],
+            )
+        )
+
+        try:
+            ffmpeg_path = deps.find_ffmpeg()
+        except Exception:
+            ffmpeg_path = None
+        print(
+            _doctor_tool_line(
+                "ffmpeg",
+                str(ffmpeg_path) if ffmpeg_path else None,
+                [str(ffmpeg_path)] if ffmpeg_path else None,
+                ["-version"],
+            )
+        )
+
+        try:
+            js_value = deps.find_js_runtime()
+        except Exception:
+            js_value = None
+        js_cmd = None
+        if js_value:
+            # Split on the first ":" only, so Windows drive letters stay intact.
+            _js_name, _sep, js_path = str(js_value).partition(":")
+            js_cmd = [js_path] if js_path else None
+        print(
+            _doctor_tool_line(
+                "JavaScript runtime",
+                str(js_value) if js_value else None,
+                js_cmd,
+                ["--version"],
+            )
+        )
+    except Exception as exc:
+        print(f"doctor failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def _handle_uninstall() -> int:
     if not sys.platform.startswith("win"):
         print("Uninstall is only available on Windows.", file=sys.stderr)
@@ -421,6 +541,8 @@ def main() -> None:
         sys.exit(_handle_uninstall())
     if "--self-test" in sys.argv:
         sys.exit(_run_self_test())
+    if "--doctor" in sys.argv:
+        sys.exit(_run_doctor())
     try:
         ensure_desktop_shortcut()
     except Exception:

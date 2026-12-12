@@ -27,12 +27,22 @@ _PROGRESS_RE = re.compile(
 _DEST_RE = re.compile(r"^\[download\]\s+Destination:\s+(?P<name>.+)$")
 _MERGER_RE = re.compile(r'^\[Merger\]\s+Merging formats into\s+"(?P<path>.+)"\s*$')
 _FILE_MARKER = "STREAMGET_FILE:"
+_ITEM_MARKER = "STREAMGET_ITEM:"
+_BEGIN_MARKER = "STREAMGET_BEGIN:"
+_ILLEGAL_NAME_CHARS = '<>:"/\\|?*'
+_RESERVED_DEVICE_NAMES = (
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".m4a", ".mp3", ".flac", ".opus", ".avi", ".wmv", ".ts"}
 _COMPONENT_RE = re.compile(r"\.f\d{3,4}\.")
 _YTDLP_403_HINT = " - Hint: update yt-dlp in Settings & Paths (YouTube changed; older yt-dlp gets HTTP 403)."
 _YTDLP_403_MARKERS = ("http error 403", "forbidden", "unable to download video data")
 _YTDLP_BOT_HINT = " - Hint: choose your browser under YouTube cookies in Settings & Paths."
 _YTDLP_BOT_MARKERS = ("sign in to confirm", "not a bot", "confirm you're not a bot")
+_JS_RUNTIME_HINT = " - Hint: YouTube now needs a JavaScript runtime (deno or node). Install it in Settings & Paths."
+_JS_RUNTIME_MARKERS = ("no supported javascript runtime", "n challenge solving failed", "js challenges")
 
 
 def _with_tool_hint(msg: str) -> str:
@@ -61,6 +71,40 @@ def _to_bytes(size: float, unit: str) -> int:
         "TiB": 1024 ** 4,
     }
     return int(size * multipliers.get(unit, 1))
+
+
+def sanitize_path_component(name: str, max_length: int = 100) -> str:
+    """Turn a value into a safe single file or folder name.
+
+    The result is identical on every platform: characters Windows rejects and
+    control characters are always replaced, even when running on Linux/macOS.
+    """
+    text = str(name or "")
+
+    chars: list[str] = []
+    for ch in text:
+        if ch in _ILLEGAL_NAME_CHARS or ord(ch) < 32:
+            chars.append("_")
+        else:
+            chars.append(ch)
+    text = "".join(chars)
+
+    # Collapse whitespace runs, then strip surrounding spaces and trailing dots.
+    text = re.sub(r"\s+", " ", text)
+    text = text.strip().rstrip(" .")
+
+    # Windows device names are reserved even with an extension (e.g. "nul.txt").
+    head = text.split(".", 1)[0].strip().upper()
+    if head in _RESERVED_DEVICE_NAMES:
+        text = "_" + text
+
+    if max_length > 0:
+        text = text[:max_length]
+    else:
+        text = ""
+    text = text.strip().rstrip(" .")
+
+    return text or "Playlist"
 
 
 def _is_tempish(path: Path) -> bool:
@@ -192,12 +236,14 @@ class DownloadRequest:
     embed_thumbnail: bool = False
     embed_subtitles: bool = False
     no_playlist: bool = False
+    playlist_folder: str | None = None
     cookies_from_browser: str | None = None
+    js_runtime: str | None = None
 
 
 @dataclass
 class Event:
-    type: str  # "log" | "progress" | "file_finished" | "finished" | "error"
+    type: str  # "log" | "progress" | "file_finished" | "finished" | "error" | "playlist_item" | "playlist_begin"
     message: str = ""
     percent: float | None = None
     downloaded_bytes: int | None = None
@@ -252,15 +298,34 @@ def build_command(req: DownloadRequest) -> list[str]:
         raise ValueError("A valid URL is required")
     if req.quality not in ALLOWED_QUALITIES:
         raise ValueError(f"Unsupported quality: {req.quality!r}")
+    if req.playlist_start is not None and req.playlist_start < 1:
+        raise ValueError("Playlist start must be 1 or higher")
+    if req.playlist_end is not None and req.playlist_end < 1:
+        raise ValueError("Playlist stop must be greater than or equal to start")
+    if req.playlist_end is not None and req.playlist_start and req.playlist_end < req.playlist_start:
+        raise ValueError("Playlist stop must be greater than or equal to start")
+
+    playlist_folder = req.playlist_folder or ""
+    if not req.no_playlist and playlist_folder:
+        # Playlist items keep their position in the name and live in a per-playlist folder.
+        output_template = (
+            req.save_dir
+            / playlist_folder
+            / "%(playlist_index)03d - %(title).150s [%(id)s] (%(height)sp).%(ext)s"
+        )
+    else:
+        output_template = req.save_dir / "%(title).150s [%(id)s] (%(height)sp).%(ext)s"
 
     cmd = list(req.ytdlp_cmd) + [
         "--newline",
         "--no-color",
         "--progress",
         "-o",
-        str(req.save_dir / "%(title).150s [%(id)s] (%(height)sp).%(ext)s"),
+        str(output_template),
         "--print",
         f"after_move:{_FILE_MARKER}%(filepath)s",
+        "--print",
+        f"after_move:{_ITEM_MARKER}%(playlist_index)s|%(playlist_count)s",
     ]
 
     cmd += ["-f", _format_for(req)]
@@ -275,14 +340,9 @@ def build_command(req: DownloadRequest) -> list[str]:
     if cookies_from_browser:
         cmd += ["--cookies-from-browser", cookies_from_browser]
 
-    has_playlist_range = (
-        (req.playlist_start is not None and req.playlist_start > 1)
-        or (req.playlist_end is not None)
-    )
-    if has_playlist_range:
-        start = req.playlist_start if req.playlist_start is not None else 1
-        end = req.playlist_end if req.playlist_end is not None else ""
-        cmd += ["--playlist-items", f"{start}-{end}"]
+    js_runtime = (req.js_runtime or "").strip()
+    if js_runtime:
+        cmd += ["--js-runtimes", js_runtime]
 
     if req.embed_thumbnail:
         cmd += ["--write-thumbnail", "--embed-thumbnail"]
@@ -291,9 +351,18 @@ def build_command(req: DownloadRequest) -> list[str]:
     if req.no_playlist:
         cmd += ["--no-playlist"]
     else:
+        start = req.playlist_start if req.playlist_start is not None else 1
+        stop = req.playlist_end if req.playlist_end is not None else ""
+        cmd += ["--playlist-items", f"{start}:{stop}"]
         # Full/partial playlist downloads should not abort on one unavailable entry.
         # Partial failures are still surfaced via per-item errors/return code accounting.
         cmd += ["--ignore-errors"]
+        # Bracket each item so the UI can show its position and title before the
+        # download starts (before_dl events run ahead of the actual transfer).
+        cmd += ["--print", f"before_dl:{_BEGIN_MARKER}%(playlist_index)s\x1f%(title)s"]
+        # Thumbnails side-by-side keep per-video previews available for the UI.
+        if not req.embed_thumbnail:
+            cmd += ["--write-thumbnail"]
 
     if req.overwrite:
         cmd += ["--force-overwrites"]
@@ -316,10 +385,46 @@ def parse_progress_line(line: str) -> Event | None:
     if not raw:
         return None
 
+    # Per-item begin marker emitted by --print "before_dl:STREAMGET_BEGIN:<index>\x1f<title>"
+    if raw.startswith(_BEGIN_MARKER):
+        payload = raw[len(_BEGIN_MARKER):]
+        index_part, sep, title_part = payload.partition("\x1f")
+        try:
+            playlist_index = int(index_part.strip())
+        except ValueError:
+            playlist_index = None
+        return Event(
+            type="playlist_begin",
+            playlist_index=playlist_index,
+            filename=title_part if sep else "",
+            message=raw,
+        )
+
     # File marker emitted by --print "STREAMGET_FILE:%(filepath)s"
     if raw.startswith(_FILE_MARKER):
         path = raw[len(_FILE_MARKER):].strip()
         return Event(type="file_finished", filepath=path, message=raw)
+
+    # Playlist item marker emitted by --print "STREAMGET_ITEM:<index>|<count>"
+    # %(playlist_index)s/%(playlist_count)s print "NA" for a single video or
+    # when the count is unknown, so non-numeric parts become None.
+    if raw.startswith(_ITEM_MARKER):
+        payload = raw[len(_ITEM_MARKER):].strip()
+        index_part, sep, count_part = payload.partition("|")
+        try:
+            playlist_index = int(index_part.strip())
+        except ValueError:
+            playlist_index = None
+        try:
+            playlist_count = int(count_part.strip()) if sep else None
+        except ValueError:
+            playlist_count = None
+        return Event(
+            type="playlist_item",
+            playlist_index=playlist_index,
+            playlist_count=playlist_count,
+            message=raw,
+        )
 
     # Error lines
     if raw.startswith("ERROR:"):
@@ -411,12 +516,15 @@ class DownloaderEngine:
         if proc.poll() is not None:
             return
 
-        # Try graceful termination of the whole process group/tree first.
+        # On Windows use /F /T directly: taskkill /T without /F is ignored for
+        # hidden-console (CREATE_NO_WINDOW) processes, so a graceful step would
+        # only waste time. The escalation block below remains as a safety net.
+        # On POSIX, try graceful termination of the whole process group first.
         try:
             if sys.platform.startswith("win"):
                 pid = str(proc.pid)
                 subprocess.run(
-                    ["taskkill", "/PID", pid, "/T"],
+                    ["taskkill", "/PID", pid, "/T", "/F"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=5,
@@ -497,6 +605,7 @@ class DownloaderEngine:
         errors: list[str] = []
         last_error: str | None = None
         last_nonempty: str | None = None
+        saw_js_warning = False
         current_filename = ""
         returncode: int | None = None
         final_returncode: int | None = None
@@ -563,9 +672,14 @@ class DownloaderEngine:
             final_returncode = None
 
             def handle_line(clean: str) -> None:
-                nonlocal last_nonempty, current_filename
+                nonlocal last_nonempty, current_filename, saw_js_warning
                 if clean.strip():
                     last_nonempty = clean
+                # Track JS runtime warnings so a hint can be added on failure.
+                if not saw_js_warning and clean:
+                    lower = clean.lower()
+                    if any(marker in lower for marker in _JS_RUNTIME_MARKERS):
+                        saw_js_warning = True
 
                 parsed = parse_progress_line(clean)
                 if parsed is None:
@@ -820,15 +934,28 @@ class DownloaderEngine:
         sync_succeeded()
 
         returncode = final_returncode
-        # Final accounting by return code (only if we didn't already fail it)
-        if returncode != 0:
-            if last_error:
-                # last_error already counted via add_error
-                pass
+        # Final accounting: a non-zero exit, or exit 0 with no verified file,
+        # is a failure. If nothing recorded an error yet, surface the last
+        # output line instead of leaving only a generic failure message.
+        if not (succeeded >= 1 and failed == 0 and returncode == 0) and not errors:
+            if last_nonempty:
+                tail = last_nonempty
+            elif returncode not in (0, None):
+                tail = f"yt-dlp exited with code {returncode}"
             else:
-                tail = last_nonempty or f"yt-dlp exited with code {returncode}"
-                add_error(tail)
-                self._emit(Event(type="error", message=errors[-1] if errors else tail))
+                tail = "yt-dlp finished without producing a file"
+            add_error(tail)
+            self._emit(Event(type="error", message=errors[-1] if errors else tail))
+
+        # If JS runtime warnings were seen and the download failed, append
+        # the hint exactly once to the first stored error. A successful
+        # download must not gain an error because of a warning.
+        if saw_js_warning and errors and not (succeeded >= 1 and failed == 0 and returncode == 0):
+            if _JS_RUNTIME_HINT not in errors[0]:
+                first_error = errors[0]
+                errors[0] = first_error + _JS_RUNTIME_HINT
+                if last_error == first_error:
+                    last_error = errors[0]
 
         result = DownloadResult(
             succeeded=succeeded,

@@ -7,13 +7,13 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="app">
+<div class="app" id="appShell">
 
   <header class="topbar">
     <div class="brand">
       <svg class="logo-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v6"/><path d="M9.5 11.5 12 14l2.5-2.5"/><path d="M8.5 16.5h7"/></svg>
       <span class="brand-name">StreamGet</span>
-      <span id="verChip" class="chip">v3.1.3 • yt-dlp + ffmpeg</span>
+      <span id="verChip" class="chip">v3.4.0 • yt-dlp + ffmpeg</span>
     </div>
     <div class="top-actions">
       <div class="theme-seg" role="group" aria-label="Theme">
@@ -102,6 +102,7 @@
           <input id="rangeStart" type="number" min="1" placeholder="1">
           <label for="rangeEnd">Stop:</label>
           <input id="rangeEnd" type="number" min="1" placeholder="All">
+          <p id="rangeError" class="field-error hidden" role="alert"></p>
         </div>
 
         <section id="previewCard" class="panel preview hidden" aria-label="Fetched video info">
@@ -222,12 +223,6 @@
             <span class="advanced-label">Update ffmpeg</span>
             <button id="updateFfmpegBtn" class="btn btn-ghost" type="button">Update ffmpeg</button>
             <span class="dim small advanced-hint">Downloads the latest ffmpeg. Fixes missing or broken media processing.</span>
-          </div>
-
-          <div class="advanced-row">
-            <span class="advanced-label">System Python (optional)</span>
-            <button id="installPythonBtn" class="btn btn-ghost" type="button">Install Python (winget)</button>
-            <span class="dim small advanced-hint">StreamGet on Windows doesn't need system Python (it embeds its own). Use this only for other tools that do.</span>
           </div>
 
           <div class="advanced-row" id="powershellRow">
@@ -373,24 +368,52 @@
   </div>
 </div>
 
-<div id="welcomeModal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="welcomeTitle">
-  <div class="modal welcome-modal" tabindex="-1">
-    <div class="modal-head welcome-head">
-      <h3 id="welcomeTitle">Welcome to StreamGet</h3>
-    </div>
-    <div class="welcome-body">
-      <p class="welcome-intro">StreamGet downloads videos and playlists. Let's make sure everything it needs is ready.</p>
-      <ul id="welcomeChecklist" class="dep-list welcome-checklist"></ul>
-      <div class="progress-wrap welcome-progress">
-        <div class="progress-track"><div id="welcomeBar" class="progress-fill welcome-bar" style="width:0%"></div></div>
+<div id="onboardingGate" class="onboarding-gate hidden" role="dialog" aria-modal="true" aria-labelledby="onboardingTitle">
+  <div class="onboarding-panel" tabindex="-1">
+    <div class="onboarding-head">
+      <span class="onboarding-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v6"/><path d="M9.5 11.5 12 14l2.5-2.5"/><path d="M8.5 16.5h7"/></svg>
+      </span>
+      <div class="onboarding-head-text">
+        <h1 id="onboardingTitle">Setting up StreamGet</h1>
+        <p class="onboarding-intro">StreamGet needs a few tools to download and convert video. They are installed automatically. This screen closes when everything is ready.</p>
       </div>
-      <p id="welcomeStatus" class="welcome-status dim" aria-live="polite"></p>
-      <pre id="welcomeLog" class="welcome-log"></pre>
     </div>
-    <div class="modal-foot welcome-foot">
-      <button id="welcomeCancelBtn" class="btn btn-ghost hidden" type="button">Cancel</button>
-      <button id="welcomeSkipBtn" class="btn btn-ghost" type="button">Skip for now</button>
-      <button id="welcomeContinueBtn" class="btn btn-grad" type="button">Continue</button>
+
+    <ul id="onboardingChecklist" class="onboarding-checklist" aria-label="Required tools">
+      <li class="onboarding-item" data-dep="ytdlp">
+        <span class="onboarding-item-name">yt-dlp</span>
+        <span class="onboarding-item-state" data-state="installing">Installing</span>
+      </li>
+      <li class="onboarding-item" data-dep="ffmpeg">
+        <span class="onboarding-item-name">ffmpeg</span>
+        <span class="onboarding-item-state" data-state="installing">Installing</span>
+      </li>
+      <li class="onboarding-item" data-dep="js_runtime">
+        <span class="onboarding-item-name">JavaScript runtime</span>
+        <span class="onboarding-item-state" data-state="installing">Installing</span>
+      </li>
+      <li class="onboarding-item" data-dep="webview">
+        <span class="onboarding-item-name">Interface libraries</span>
+        <span class="onboarding-item-state" data-state="installing">Installing</span>
+      </li>
+      <li class="onboarding-item" data-dep="webview2">
+        <span class="onboarding-item-name">WebView2 runtime</span>
+        <span class="onboarding-item-state" data-state="installing">Installing</span>
+      </li>
+    </ul>
+
+    <div class="onboarding-progress">
+      <div class="progress-track"><div id="onboardingBar" class="progress-fill onboarding-bar" style="width:0%"></div></div>
+      <p id="onboardingStatus" class="onboarding-status dim" aria-live="polite"></p>
+    </div>
+
+    <pre id="onboardingLog" class="onboarding-log" aria-label="Install log"></pre>
+
+    <p id="onboardingError" class="onboarding-error hidden" role="alert"></p>
+
+    <div class="onboarding-actions">
+      <button id="onboardingRetryBtn" class="btn btn-grad hidden" type="button">Retry</button>
     </div>
   </div>
 </div>
